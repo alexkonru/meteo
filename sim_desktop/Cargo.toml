@@ -1,0 +1,20 @@
+[package]
+name = "sim_desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core_logic.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+rand.workspace = true
+urlencoding.workspace = true
+# Генерация матричных QR-кодов для экрана настроек и веб-портала
+qrcode.workspace = true
+
+# HTTP-клиент для запросов к Open-Meteo API на ноутбуке
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+# Чтение WAV-сэмплов и вывод звука через аудиокарту ноутбука
+hound = "3.5"
+rodio = "0.19"
