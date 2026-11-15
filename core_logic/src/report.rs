@@ -179,12 +179,16 @@ pub fn compute_indoor_apparent_temperature_c(
 
 /// Apparent temperature outdoors with full biometeorological zones.
 ///
-/// - Cold zone (`temp_c <= 10.0`): JAG/TI Wind Chill with smooth interpolation
+/// - Cold zone (`temp_c <= 8.0`): JAG/TI Wind Chill with smooth interpolation
 ///   below 4.8 km/h and a humid-frost correction.
 /// - Hot zone (`temp_c >= 26.0` and `rh >= 40.0`): NOAA Rothfusz Heat Index
 ///   minus wind cooling.
-/// - Moderate zone (`10.0 < temp_c < 26.0`): Steadman vapour balance with the
+/// - Moderate zone (`temp_c > 12.0`): Steadman vapour balance with the
 ///   Magnus vapour pressure.
+///
+/// In the transition band `8.0 < temp_c <= 12.0` the Wind Chill and Steadman
+/// results are linearly blended with weight `t = (temp_c - 8.0) / 4.0`, so the
+/// physical-zone switch at +10 °C is invisible.
 pub fn compute_outdoor_apparent_temperature_c(
     temp_c: f32,
     wind_speed_kmh: Option<f32>,
@@ -194,39 +198,55 @@ pub fn compute_outdoor_apparent_temperature_c(
     let rh = rh_pct.unwrap_or(50.0);
     let v_kmh = wind_speed_kmh.unwrap_or(0.0);
 
-    if temp_c <= 10.0 {
-        if v_kmh > 4.8 {
-            let pv = v_kmh.powf(0.16);
-            let mut wc = 13.12 + 0.6215 * temp_c - 11.37 * pv + 0.3965 * temp_c * pv;
-            if temp_c < 0.0 && rh > 75.0 {
-                wc -= 0.025 * (rh - 75.0);
-            }
-            return wc;
-        }
-        if v_kmh > 0.0 {
-            let pv = 4.8f32.powf(0.16);
-            let wc_48 = 13.12 + 0.6215 * temp_c - 11.37 * pv + 0.3965 * temp_c * pv;
-            let interp = temp_c + (wc_48 - temp_c) * (v_kmh / 4.8);
-            if temp_c < 0.0 && rh > 75.0 {
-                return interp - 0.025 * (rh - 75.0);
-            }
-            return interp;
-        }
-        if temp_c < 0.0 && rh > 75.0 {
-            return temp_c - 0.025 * (rh - 75.0);
-        }
-        return temp_c;
+    if temp_c <= 8.0 {
+        return wind_chill_cold_zone(temp_c, v_kmh, rh);
     }
 
-    if temp_c >= 26.0 && rh >= 40.0 {
+    let steadman = if temp_c >= 26.0 && rh >= 40.0 {
         let mut hi = compute_heat_index_c(temp_c, rh);
         hi -= 0.45 * (v_kmh / 3.6);
-        return hi;
-    }
+        hi
+    } else {
+        // Moderate zone: Steadman vapour balance with Magnus pressure
+        let e = actual_vapor_pressure_hpa(temp_c, rh, pressure_hpa);
+        temp_c + 0.33 * (e - 10.0) - 0.70 * (v_kmh / 3.6)
+    };
 
-    // Moderate zone: Steadman vapour balance with Magnus pressure
-    let e = actual_vapor_pressure_hpa(temp_c, rh, pressure_hpa);
-    temp_c + 0.33 * (e - 10.0) - 0.70 * (v_kmh / 3.6)
+    // Переходная зона 8..12 °C: линейная склейка Wind Chill и Стедмана,
+    // чтобы на границе зон не было скачка.
+    if temp_c <= 12.0 {
+        let wind_chill = wind_chill_cold_zone(temp_c, v_kmh, rh);
+        let t = (temp_c - 8.0) / 4.0;
+        return wind_chill * (1.0 - t) + steadman * t;
+    }
+    steadman
+}
+
+/// Значение Wind Chill холодной зоны (JAG/TI) с плавной интерполяцией
+/// ниже порога 4.8 км/ч и влажно-морозной поправкой при отрицательных
+/// температурах.
+fn wind_chill_cold_zone(temp_c: f32, v_kmh: f32, rh: f32) -> f32 {
+    if v_kmh > 4.8 {
+        let pv = v_kmh.powf(0.16);
+        let mut wc = 13.12 + 0.6215 * temp_c - 11.37 * pv + 0.3965 * temp_c * pv;
+        if temp_c < 0.0 && rh > 75.0 {
+            wc -= 0.025 * (rh - 75.0);
+        }
+        return wc;
+    }
+    if v_kmh > 0.0 {
+        let pv = 4.8f32.powf(0.16);
+        let wc_48 = 13.12 + 0.6215 * temp_c - 11.37 * pv + 0.3965 * temp_c * pv;
+        let interp = temp_c + (wc_48 - temp_c) * (v_kmh / 4.8);
+        if temp_c < 0.0 && rh > 75.0 {
+            return interp - 0.025 * (rh - 75.0);
+        }
+        return interp;
+    }
+    if temp_c < 0.0 && rh > 75.0 {
+        return temp_c - 0.025 * (rh - 75.0);
+    }
+    temp_c
 }
 
 /// Hybrid outdoor apparent temperature combining the local sensor with the
@@ -284,6 +304,8 @@ fn build_current_summary(
         .forecast
         .and_then(|forecast| current_hour(forecast, input.now));
 
+    let detailed_indoor_feels = options.detailed && input.indoor.is_some();
+
     if let Some(outdoor) = input.outdoor {
         push_temperature(tokens, "lead_temp_out", outdoor.temperature_c, options);
         let apparent = current.map_or_else(
@@ -306,21 +328,44 @@ fn build_current_summary(
                 )
             },
         );
-        push_temperature(tokens, "lead_temp_feels", apparent, options);
+        if !detailed_indoor_feels {
+            push_temperature(tokens, "lead_temp_feels", apparent, options);
+        }
     } else if let Some(hour) = current
         && let Some(feels_like) = hour.apparent_temperature_c
+        && !detailed_indoor_feels
     {
         push_temperature(tokens, "lead_temp_feels", feels_like, options);
     }
 
     if let Some(indoor) = input.indoor {
         push_temperature(tokens, "lead_temp_in", indoor.temperature_c, options);
+        if options.detailed {
+            let indoor_feels = compute_indoor_apparent_temperature_c(
+                indoor.temperature_c,
+                indoor.relative_humidity_pct,
+                Some(indoor.pressure_hpa),
+            );
+            push_temperature(tokens, "lead_temp_in_feels", indoor_feels, options);
+        }
         push_integer_with_unit(
             tokens,
             "lead_hum_in",
             indoor.relative_humidity_pct.round() as i64,
             Unit::Percent,
         );
+        if options.detailed {
+            tokens.push(
+                match indoor.relative_humidity_pct {
+                    h if h < 30.0 => "indoor_air_dry",
+                    h if h <= 60.0 => "indoor_air_comfort",
+                    _ => "indoor_air_humid",
+                }
+                .to_owned(),
+            );
+            let dew_point = compute_dew_point_c(indoor.temperature_c, indoor.relative_humidity_pct);
+            push_temperature(tokens, "lead_dew_point", dew_point, options);
+        }
         push_pressure(tokens, "lead_press_pa", indoor.pressure_hpa, options);
         if let Some(trend) = input.baro_trend {
             tokens.push(trend.token().to_owned());
@@ -936,6 +981,34 @@ mod tests {
         assert!(
             (compute_apparent_temperature_c(temp, Some(4.0), Some(rh)) - expected).abs() < 0.001
         );
+    }
+
+    #[test]
+    fn apparent_temperature_no_jump_in_transition_band() {
+        // Шаг 0.05° вокруг границы зон: максимум скачка между соседними
+        // точками не должен превышать вложенную погрешность шага.
+        let step = 0.05f32;
+        let mut prev = Some(compute_apparent_temperature_c(6.0, Some(15.0), Some(60.0)));
+        let mut temp = 6.0;
+        while temp < 14.0 {
+            temp += step;
+            let current = compute_apparent_temperature_c(temp, Some(15.0), Some(60.0));
+            if let Some(previous) = prev {
+                assert!(
+                    (current - previous).abs() < step * 2.0,
+                    "jump {} -> {} at {}",
+                    previous,
+                    current,
+                    temp
+                );
+            }
+            prev = Some(current);
+        }
+        // Внутри зоны склейки значение строго между WC и Стедманом.
+        let wc = wind_chill_cold_zone(10.0, 15.0, 50.0);
+        let stead_t = 10.0 + 0.33 * (6.146 - 10.0) - 0.70 * (15.0 / 3.6);
+        let blended = compute_apparent_temperature_c(10.0, Some(15.0), Some(50.0));
+        assert!((blended - 0.5 * (wc + stead_t)).abs() < 0.05);
     }
 
     #[test]

@@ -72,6 +72,86 @@ fn report_tokens_resolve_to_existing_wav_files() {
 }
 
 #[test]
+fn detailed_indoor_tokens_resolve_to_existing_wav_files() {
+    let now = Utc.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).unwrap();
+    let outdoor = OutdoorReading {
+        temperature_c: -5.0,
+        sampled_at: now,
+    };
+    let indoor = IndoorReading {
+        temperature_c: 21.0,
+        relative_humidity_pct: 45.0,
+        pressure_hpa: 1013.2,
+        sampled_at: now,
+    };
+    let input = ReportInput {
+        now,
+        connected: false,
+        outdoor: Some(&outdoor),
+        indoor: Some(&indoor),
+        forecast: None,
+        freshness: ForecastFreshness::Missing,
+        holidays: &[],
+        baro_trend: None,
+    };
+    let tokens = build_report(
+        &input,
+        &ReportOptions {
+            detailed: true,
+            ..ReportOptions::default()
+        },
+        ReportIntent::CurrentSummary,
+    );
+
+    assert!(tokens.contains(&"lead_temp_in_feels".to_owned()));
+    assert!(tokens.iter().any(|t| t.starts_with("indoor_air_")));
+    assert!(tokens.contains(&"lead_dew_point".to_owned()));
+    assert!(!tokens.contains(&"lead_temp_feels".to_owned()));
+
+    let missing: Vec<_> = tokens
+        .iter()
+        .filter(|token| !token_has_audio(token))
+        .collect();
+    assert!(missing.is_empty(), "missing audio for tokens: {missing:?}");
+}
+
+#[test]
+fn detailed_indoor_humidity_rating_thresholds() {
+    let now = Utc.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).unwrap();
+    for (humidity, expected) in [
+        (20.0, "indoor_air_dry"),
+        (45.0, "indoor_air_comfort"),
+        (75.0, "indoor_air_humid"),
+    ] {
+        let indoor = IndoorReading {
+            temperature_c: 21.0,
+            relative_humidity_pct: humidity,
+            pressure_hpa: 1013.2,
+            sampled_at: now,
+        };
+        let input = ReportInput {
+            now,
+            connected: false,
+            outdoor: None,
+            indoor: Some(&indoor),
+            forecast: None,
+            freshness: ForecastFreshness::Missing,
+            holidays: &[],
+            baro_trend: None,
+        };
+        let tokens = build_report(
+            &input,
+            &ReportOptions {
+                detailed: true,
+                ..ReportOptions::default()
+            },
+            ReportIntent::CurrentSummary,
+        );
+        assert!(tokens.contains(&expected.to_owned()), "humidity {humidity}");
+    }
+}
+
+#[test]
 fn calendar_covers_every_year_from_2026_through_2099() {
     let calendar = calendar();
     for year in 2026..=2099 {
@@ -110,7 +190,9 @@ fn all_nav_tokens_have_audio() {
         ScreenId::MainIndoor,
         ScreenId::Hourly,
         ScreenId::Weekly,
-        ScreenId::Graphs,
+        ScreenId::GraphPressure,
+        ScreenId::GraphOutdoorTemp,
+        ScreenId::GraphIndoorTemp,
         ScreenId::Insights,
         ScreenId::Slideshow,
         ScreenId::Settings,
@@ -234,6 +316,11 @@ fn all_voice_command_tokens_have_audio() {
         VoiceCommand::HumidityOnly,
         VoiceCommand::VisibilityOnly,
         VoiceCommand::UvIndexOnly,
+        VoiceCommand::AckReady,
+        VoiceCommand::NextScreen,
+        VoiceCommand::PreviousScreen,
+        VoiceCommand::VolumeUp,
+        VoiceCommand::VolumeDown,
     ];
 
     for cmd in commands {
@@ -281,4 +368,29 @@ fn parse_voice_query_key_phrases() {
         parse_voice_query("", Gender::Feminine),
         ParseOutcome::HeardNothing("err_not_heard_f")
     );
+
+    assert!(matches!(
+        parse_voice_query("синоптик", Gender::Masculine),
+        ParseOutcome::Command(VoiceCommand::AckReady)
+    ));
+    assert!(matches!(
+        parse_voice_query("синоптик какая погода на улице", Gender::Masculine),
+        ParseOutcome::Command(VoiceCommand::SpeakReport(ReportIntent::CurrentSummary))
+    ));
+    assert!(matches!(
+        parse_voice_query("следующий экран", Gender::Masculine),
+        ParseOutcome::Command(VoiceCommand::NextScreen)
+    ));
+    assert!(matches!(
+        parse_voice_query("предыдущий экран", Gender::Masculine),
+        ParseOutcome::Command(VoiceCommand::PreviousScreen)
+    ));
+    assert!(matches!(
+        parse_voice_query("громче", Gender::Masculine),
+        ParseOutcome::Command(VoiceCommand::VolumeUp)
+    ));
+    assert!(matches!(
+        parse_voice_query("тише", Gender::Masculine),
+        ParseOutcome::Command(VoiceCommand::VolumeDown)
+    ));
 }

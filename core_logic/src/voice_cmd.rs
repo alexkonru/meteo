@@ -7,6 +7,9 @@ use crate::speech::{self, Gender, Unit};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Ключевое слово активации голосового управления.
+pub const WAKE_WORD: &str = "синоптик";
+
 /// Экран станции.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScreenId {
@@ -15,21 +18,32 @@ pub enum ScreenId {
     MainIndoor,
     Hourly,
     Weekly,
-    Graphs,
+    /// Атмосферное давление за 24 ч (прежде — единственный экран «Графики»,
+    /// старое имя остаётся допустимым при десериализации конфигураций).
+    #[serde(alias = "Graphs")]
+    GraphPressure,
+    GraphOutdoorTemp,
+    GraphIndoorTemp,
     Insights,
     Slideshow,
     Settings,
 }
 
 impl ScreenId {
+    /// Алиас прежнего единого экрана графиков.
+    #[allow(non_upper_case_globals)]
+    pub const Graphs: ScreenId = ScreenId::GraphPressure;
+
     pub fn nav_token(self) -> &'static str {
         match self {
-            // В аудиобанке нет отдельных nav_outdoor/nav_indoor.wav —
-            // все три главных экрана озвучиваются одним nav_main.wav.
-            ScreenId::MainHybrid | ScreenId::MainOutdoor | ScreenId::MainIndoor => "nav_main",
+            ScreenId::MainHybrid => "nav_main",
+            ScreenId::MainOutdoor => "nav_main_outdoor",
+            ScreenId::MainIndoor => "nav_main_indoor",
             ScreenId::Hourly => "nav_hourly",
             ScreenId::Weekly => "nav_week",
-            ScreenId::Graphs => "nav_graphs",
+            ScreenId::GraphPressure => "nav_graph_pressure",
+            ScreenId::GraphOutdoorTemp => "nav_graph_outdoor_temp",
+            ScreenId::GraphIndoorTemp => "nav_graph_indoor_temp",
             ScreenId::Insights => "nav_sport_dacha",
             ScreenId::Slideshow => "nav_slideshow",
             ScreenId::Settings => "nav_settings",
@@ -45,7 +59,9 @@ impl ScreenId {
             ScreenId::MainIndoor => "indoor",
             ScreenId::Hourly => "hourly",
             ScreenId::Weekly => "weekly",
-            ScreenId::Graphs => "graphs",
+            ScreenId::GraphPressure => "graphs",
+            ScreenId::GraphOutdoorTemp => "graphs-outdoor",
+            ScreenId::GraphIndoorTemp => "graphs-indoor",
             ScreenId::Insights => "insights",
             ScreenId::Slideshow => "slideshow",
             ScreenId::Settings => "settings",
@@ -60,7 +76,9 @@ impl ScreenId {
             ScreenId::MainIndoor => "Дом",
             ScreenId::Hourly => "Почасовой",
             ScreenId::Weekly => "Неделя",
-            ScreenId::Graphs => "Графики",
+            ScreenId::GraphPressure => "Давление",
+            ScreenId::GraphOutdoorTemp => "Улица, 24 ч",
+            ScreenId::GraphIndoorTemp => "Дом, 24 ч",
             ScreenId::Insights => "Сезон",
             ScreenId::Slideshow => "Слайд-шоу",
             ScreenId::Settings => "Настройки",
@@ -87,6 +105,16 @@ pub enum VoiceCommand {
     VisibilityOnly,
     /// Озвучить только УФ-индекс.
     UvIndexOnly,
+    /// Активация по ключевому слову без последующей команды.
+    AckReady,
+    /// Перейти к следующему экрану.
+    NextScreen,
+    /// Перейти к предыдущему экрану.
+    PreviousScreen,
+    /// Увеличить громкость.
+    VolumeUp,
+    /// Уменьшить громкость.
+    VolumeDown,
 }
 
 impl VoiceCommand {
@@ -179,6 +207,11 @@ impl VoiceCommand {
                 tokens.push(level.to_owned());
                 tokens
             }
+            Self::AckReady => vec!["ack_ready".to_owned()],
+            Self::NextScreen => vec!["nav_next".to_owned()],
+            Self::PreviousScreen => vec!["nav_prev".to_owned()],
+            Self::VolumeUp => vec!["cmd_vol_up".to_owned()],
+            Self::VolumeDown => vec!["cmd_vol_down".to_owned()],
         }
     }
 }
@@ -208,12 +241,38 @@ fn has_any(text: &str, roots: &[&str]) -> bool {
 
 /// Разбирает голосовую команду.
 pub fn parse_voice_query(query: &str, gender: Gender) -> ParseOutcome {
-    let text = normalize(query);
+    let mut text = normalize(query);
     if text.is_empty() {
         return ParseOutcome::HeardNothing(match gender {
             Gender::Masculine => "err_not_heard_m",
             Gender::Feminine => "err_not_heard_f",
         });
+    }
+
+    if text == WAKE_WORD {
+        return ParseOutcome::Command(VoiceCommand::AckReady);
+    }
+    if let Some(rest) = text.strip_prefix(WAKE_WORD)
+        && let Some(rest) = rest.strip_prefix(' ')
+    {
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return ParseOutcome::Command(VoiceCommand::AckReady);
+        }
+        text = rest.to_owned();
+    }
+
+    if has_any(&text, &["следующ", "дальше", "вперед"]) {
+        return ParseOutcome::Command(VoiceCommand::NextScreen);
+    }
+    if has_any(&text, &["предыдущ", "назад"]) {
+        return ParseOutcome::Command(VoiceCommand::PreviousScreen);
+    }
+    if has_any(&text, &["громче", "прибавь звук", "громкость выше"]) {
+        return ParseOutcome::Command(VoiceCommand::VolumeUp);
+    }
+    if has_any(&text, &["тише", "убавь звук", "громкость ниже"]) {
+        return ParseOutcome::Command(VoiceCommand::VolumeDown);
     }
 
     if has_any(&text, &["слайд", "фото", "слайдшоу", "картинк"]) {
@@ -226,10 +285,12 @@ pub fn parse_voice_query(query: &str, gender: Gender) -> ParseOutcome {
     if has_any(&text, &["главн", "домой", "текущ"]) && context_words {
         return ParseOutcome::Command(VoiceCommand::Navigate(ScreenId::MainHybrid));
     }
-    if has_any(&text, &["экран улицы", "улица", "на улице"]) {
+    if has_any(&text, &["экран улицы"]) || (context_words && has_any(&text, &["улиц", "на улице"]))
+    {
         return ParseOutcome::Command(VoiceCommand::Navigate(ScreenId::MainOutdoor));
     }
-    if has_any(&text, &["экран дома", "дом", "в доме"]) {
+    if has_any(&text, &["экран дома"]) || (context_words && has_any(&text, &["дом", "в доме"]))
+    {
         return ParseOutcome::Command(VoiceCommand::Navigate(ScreenId::MainIndoor));
     }
     if has_any(&text, &["почасов", "по часам"]) {

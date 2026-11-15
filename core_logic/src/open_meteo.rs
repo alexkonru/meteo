@@ -133,7 +133,10 @@ pub fn parse_forecast(
 ) -> Result<ForecastSnapshot, ForecastParseError> {
     let raw: RawResponse = serde_json::from_slice(payload)?;
     let hourly = convert_hourly(&raw.hourly)?;
-    let daily = convert_daily(&raw.daily, raw.utc_offset_seconds)?;
+    let mut daily = convert_daily(&raw.daily, raw.utc_offset_seconds)?;
+    if daily.len() > crate::FORECAST_DAYS {
+        daily.drain(0..daily.len() - crate::FORECAST_DAYS); // прошедшие сутки идут первыми — отрезаем спереди
+    }
 
     let valid_from =
         hourly
@@ -478,6 +481,149 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn eight_daily_forecasts_are_trimmed_to_seven() {
+        let fetched = "2026-01-01T00:00:00Z".parse().unwrap();
+        // 8 daily records: 1 прошедший день + 7 дней прогноза.
+        let mut daily_times = Vec::new();
+        let mut daily_weather = Vec::new();
+        let mut daily_tmin = Vec::new();
+        let mut daily_tmax = Vec::new();
+        let mut daily_precip = Vec::new();
+        let mut daily_prob = Vec::new();
+        let mut daily_snow = Vec::new();
+        let mut daily_sunrise = Vec::new();
+        let mut daily_sunset = Vec::new();
+        let mut daily_uv = Vec::new();
+        for offset in 0..8i64 {
+            daily_times.push(1767225600 + offset * 86400);
+            daily_weather.push(Some(0));
+            daily_tmin.push(Some(-10.0));
+            daily_tmax.push(Some(-2.0));
+            daily_precip.push(Some(0.0));
+            daily_prob.push(Some(10.0));
+            daily_snow.push(Some(0.0));
+            daily_sunrise.push(Some(1767247200 + offset * 86400));
+            daily_sunset.push(Some(1767272400 + offset * 86400));
+            daily_uv.push(Some(0.0));
+        }
+        let payload = format!(
+            r#"{{
+              "latitude": 58.0,
+              "longitude": 56.25,
+              "utc_offset_seconds": 18000,
+              "timezone": "Asia/Yekaterinburg",
+              "hourly": {{
+                "time": [1767225600, 1767229200, 1767232800],
+                "temperature_2m": [-10.5, null, -12.0],
+                "relative_humidity_2m": [80.0, 81.0, 82.0],
+                "apparent_temperature": [-15.0, -16.0, -17.0],
+                "precipitation": [0.0, 0.2, 0.0],
+                "precipitation_probability": [0.0, 35.0, 10.0],
+                "snowfall": [0.0, 0.1, 0.0],
+                "weather_code": [0, 71, 0],
+                "wind_speed_10m": [5.0, 6.0, 7.0],
+                "wind_gusts_10m": [9.0, 10.0, 11.0],
+                "pressure_msl": [1013.0, 1012.5, 1012.0],
+                "soil_temperature_0cm": [-1.0, -1.5, -2.0],
+                "soil_moisture_0_to_1cm": [0.3, 0.31, 0.32],
+                "snow_depth": [0.0, 0.15, 0.0],
+                "visibility": [10000.0, 4000.0, 8000.0],
+                "uv_index": [0.0, 1.0, 2.0]
+              }},
+              "daily": {{
+                "time": [{time}],
+                "weather_code": [{weather}],
+                "temperature_2m_min": [{tmin}],
+                "temperature_2m_max": [{tmax}],
+                "precipitation_sum": [{precip}],
+                "precipitation_probability_max": [{prob}],
+                "snowfall_sum": [{snow}],
+                "sunrise": [{sunrise}],
+                "sunset": [{sunset}],
+                "uv_index_max": [{uv}]
+              }}
+            }}"#,
+            time = daily_times
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            weather = daily_weather
+                .iter()
+                .map(|t| t
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            tmin = daily_tmin
+                .iter()
+                .map(|t| t
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            tmax = daily_tmax
+                .iter()
+                .map(|t| t
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            precip = daily_precip
+                .iter()
+                .map(|t| t
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            prob = daily_prob
+                .iter()
+                .map(|t| t
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            snow = daily_snow
+                .iter()
+                .map(|t| t
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            sunrise = daily_sunrise
+                .iter()
+                .map(|t| t
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            sunset = daily_sunset
+                .iter()
+                .map(|t| t
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            uv = daily_uv
+                .iter()
+                .map(|t| t
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        let forecast = parse_forecast(payload.as_bytes(), fetched, "open-meteo").unwrap();
+        assert_eq!(forecast.daily.len(), 7);
+        // Первый день в payload — прошедшие сутки, отрезается. daily[0] — второй день.
+        assert_eq!(
+            forecast.daily[0].date,
+            chrono::DateTime::from_timestamp(1767225600 + 86400, 0)
+                .unwrap()
+                .date_naive()
+        );
     }
 
     #[test]

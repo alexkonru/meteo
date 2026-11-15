@@ -815,7 +815,7 @@ def collect_tasks(full_bank: dict) -> list:
 
 
 def main():
-  with open("phrases_manifest.json", "r", encoding="utf-8") as f:
+  with open("/home/alexandr/Документы/GitHub/meteo/audio/phrases_manifest.json", "r", encoding="utf-8") as f:
     manifest = json.load(f)
 
   print(f"Читаю праздники из файла: {HOLIDAYS_FILE}")

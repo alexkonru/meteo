@@ -75,14 +75,24 @@ impl AnimationMode {
     }
 }
 
+/// Учётные данные сети Wi-Fi станции.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiCredential {
+    pub ssid: String,
+    pub password: String,
+}
+
 /// Конфигурация станции.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StationConfig {
-    /// Сеть Wi-Fi
+    /// Сеть Wi-Fi (устаревшее поле, оставлено для совместимости)
     #[serde(default)]
     pub wifi_ssid: String,
     #[serde(default)]
     pub wifi_password: String,
+    /// Список сетей Wi-Fi 2.4 ГГц в порядке предпочтения
+    #[serde(default)]
+    pub wifi_networks: Vec<WifiCredential>,
     #[serde(default = "default_true")]
     pub ap_fallback_enabled: bool,
 
@@ -117,6 +127,11 @@ pub struct StationConfig {
     pub quiet_end_hour: u8,
     #[serde(default)]
     pub mic_gain_db: i8,
+
+    /// `true` — проводной DS18B20 стоит на улице; `false` — зонд в помещении,
+    /// и уличная температура берётся из ближайшего часа прогноза.
+    #[serde(default = "default_true")]
+    pub outdoor_sensor_installed: bool,
 
     /// Экран и слайд-шоу
     #[serde(default = "default_brightness_day")]
@@ -204,7 +219,9 @@ fn default_enabled_screens() -> Vec<ScreenId> {
         ScreenId::MainIndoor,
         ScreenId::Hourly,
         ScreenId::Weekly,
-        ScreenId::Graphs,
+        ScreenId::GraphPressure,
+        ScreenId::GraphOutdoorTemp,
+        ScreenId::GraphIndoorTemp,
         ScreenId::Insights,
         ScreenId::Slideshow,
         ScreenId::Settings,
@@ -216,6 +233,16 @@ impl Default for StationConfig {
         Self {
             wifi_ssid: String::new(),
             wifi_password: String::new(),
+            wifi_networks: vec![
+                WifiCredential {
+                    ssid: "RT-335-2.4GHz".to_owned(),
+                    password: "13102019".to_owned(),
+                },
+                WifiCredential {
+                    ssid: "YOTA-7931".to_owned(),
+                    password: "55EC2157".to_owned(),
+                },
+            ],
             ap_fallback_enabled: true,
             latitude: 58.0105,
             longitude: 56.2502,
@@ -232,6 +259,7 @@ impl Default for StationConfig {
             quiet_start_hour: 23,
             quiet_end_hour: 7,
             mic_gain_db: 0,
+            outdoor_sensor_installed: true,
             brightness_day_pct: 90,
             brightness_night_pct: 25,
             live_weather_animations: true,
@@ -327,9 +355,9 @@ impl StationConfig {
     /// Ссылка на локальный веб-портал настроек для QR-кода.
     pub fn qr_web_portal_url(ip_or_host: &str, port: u16) -> String {
         if port == 80 {
-            format!("http://{}/", ip_or_host)
+            format!("http://{}/config", ip_or_host)
         } else {
-            format!("http://{}:{}/", ip_or_host, port)
+            format!("http://{}:{}/config", ip_or_host, port)
         }
     }
 
@@ -435,6 +463,27 @@ mod tests {
     }
 
     #[test]
+    fn outdoor_sensor_flag_defaults_to_true() {
+        assert!(StationConfig::default().outdoor_sensor_installed);
+        let parsed: StationConfig = serde_json::from_str(
+            r#"{"latitude":58.0,"longitude":56.0,"location_name":"Пермь","altitude_m":120.0}"#,
+        )
+        .unwrap();
+        assert!(parsed.outdoor_sensor_installed);
+    }
+
+    #[test]
+    fn outdoor_sensor_flag_roundtrips_false() {
+        let config = StationConfig {
+            outdoor_sensor_installed: false,
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&config).unwrap();
+        let parsed: StationConfig = serde_json::from_str(&text).unwrap();
+        assert!(!parsed.outdoor_sensor_installed);
+    }
+
+    #[test]
     fn invalid_latitude_is_rejected() {
         let config = StationConfig {
             latitude: 91.0,
@@ -531,13 +580,13 @@ mod tests {
     #[test]
     fn qr_web_portal_url_default_port() {
         let url = StationConfig::qr_web_portal_url("192.168.1.50", 80);
-        assert_eq!(url, "http://192.168.1.50/");
+        assert_eq!(url, "http://192.168.1.50/config");
     }
 
     #[test]
     fn qr_web_portal_url_custom_port() {
         let url = StationConfig::qr_web_portal_url("192.168.1.50", 8080);
-        assert_eq!(url, "http://192.168.1.50:8080/");
+        assert_eq!(url, "http://192.168.1.50:8080/config");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 pub mod config;
 pub mod geocoding;
 pub mod history;
+pub mod kws;
 pub mod open_meteo;
 pub mod report;
 pub mod speech;
@@ -24,6 +25,27 @@ pub const HOLIDAY_LAST_YEAR: i32 = 2099;
 pub struct OutdoorReading {
     pub temperature_c: f32,
     pub sampled_at: DateTime<Utc>,
+}
+
+/// Current outdoor temperature taken from the nearest hourly forecast slot.
+///
+/// Used when the wired DS18B20 probe is still indoors
+/// (`StationConfig::outdoor_sensor_installed == false`).
+pub fn outdoor_from_forecast(
+    forecast: Option<&ForecastSnapshot>,
+    now: DateTime<Utc>,
+) -> Option<OutdoorReading> {
+    let forecast = forecast?;
+    forecast
+        .hourly
+        .iter()
+        .filter_map(|hour| hour.temperature_c.map(|temperature| (hour.at, temperature)))
+        .filter(|(_, temperature)| temperature.is_finite() && (-55.0..=125.0).contains(temperature))
+        .min_by_key(|(at, _)| (*at - now).num_seconds().unsigned_abs())
+        .map(|(sampled_at, temperature_c)| OutdoorReading {
+            temperature_c,
+            sampled_at,
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -351,6 +373,20 @@ fn validate_events(events: &[HolidayEvent]) -> Result<(), ValidationError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn outdoor_from_forecast_picks_nearest_hour() {
+        let now = "2026-01-01T10:40:00Z".parse().unwrap();
+        let forecast = sample_forecast(now);
+        let reading = outdoor_from_forecast(Some(&forecast), now).unwrap();
+        assert_eq!(reading.sampled_at, forecast.hourly[0].at);
+        assert_eq!(reading.temperature_c, -10.0);
+    }
+
+    #[test]
+    fn outdoor_from_forecast_returns_none_without_data() {
+        assert!(outdoor_from_forecast(None, Utc::now()).is_none());
+    }
+
     fn sample_forecast(fetched_at: DateTime<Utc>) -> ForecastSnapshot {
         let valid_from = "2026-01-01T00:00:00Z".parse().unwrap();
         ForecastSnapshot {
@@ -423,16 +459,63 @@ mod tests {
     }
 
     #[test]
-    fn forecast_freshness_and_offline_fallback_are_explicit() {
-        let fetched = "2026-01-01T00:00:00Z".parse().unwrap();
-        let now = fetched + Duration::hours(4);
-        let forecast = sample_forecast(fetched);
-        let freshness = forecast.freshness(now, Duration::hours(6));
-        assert!(matches!(freshness, ForecastFreshness::Fresh { .. }));
-        assert_eq!(station_mode(false, freshness), StationMode::Offline);
+    fn station_mode_all_combinations() {
+        // Online whenever connected, regardless of freshness.
+        let fresh = ForecastFreshness::Fresh {
+            age: Duration::minutes(5),
+        };
+        assert_eq!(
+            station_mode(true, fresh),
+            StationMode::Online,
+            "connected + fresh => Online"
+        );
+        assert_eq!(
+            station_mode(
+                true,
+                ForecastFreshness::Stale {
+                    age: Duration::hours(4),
+                }
+            ),
+            StationMode::Online,
+            "connected + stale => Online (connectivity matters, not freshness)"
+        );
+        assert_eq!(
+            station_mode(
+                true,
+                ForecastFreshness::OutsideValidity {
+                    age: Duration::hours(24),
+                }
+            ),
+            StationMode::Online,
+            "connected + outside validity => Online"
+        );
+        assert_eq!(
+            station_mode(false, fresh),
+            StationMode::Offline,
+            "not connected + fresh => Offline"
+        );
+
+        // Stale/OutsideValidity with cached data => Offline when not connected.
+        let stale = ForecastFreshness::Stale {
+            age: Duration::hours(4),
+        };
+        assert_eq!(
+            station_mode(false, stale),
+            StationMode::Offline,
+            "not connected + stale => Offline"
+        );
+
+        // Нет прогноза, но связь есть → Online.
+        assert_eq!(
+            station_mode(true, ForecastFreshness::Missing),
+            StationMode::Online,
+            "connected + missing => Online (связь есть)"
+        );
+        // Нет связи и нет прогноза → OfflineNoForecast.
         assert_eq!(
             station_mode(false, ForecastFreshness::Missing),
-            StationMode::OfflineNoForecast
+            StationMode::OfflineNoForecast,
+            "not connected + missing => OfflineNoForecast"
         );
     }
 

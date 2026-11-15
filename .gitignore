@@ -1,3 +1,46 @@
-/target
-/cache
-*.lock
+# Rust / Cargo (workspace: core_logic, sim_desktop и отдельная прошивка firmware_s3)
+target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Артефакты сборки ESP32-S3
+.embuild/
+*.bin
+*.elf
+*.map
+*.uf2
+
+# Локальный кэш прогноза, история датчиков и конфиг с паролями от Wi-Fi
+cache/
+!cache/.gitkeep
+
+# Сгенерированные WAV-файлы (~196 МБ, воспроизводятся скриптом audio/main.py)
+# Календарь праздников (holidays_calendar.json, holidays_map.json) остаётся в Git
+audio/sdcard_voices/**/*.wav
+
+# Python и артефакты обучения KWS-моделей (tools/)
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+tools/dataset/
+tools/checkpoints/
+*.pt
+*.pth
+*.onnx
+
+# Логи мониторинга и временные файлы
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# IDE и ОС
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
