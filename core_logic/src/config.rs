@@ -233,16 +233,9 @@ impl Default for StationConfig {
         Self {
             wifi_ssid: String::new(),
             wifi_password: String::new(),
-            wifi_networks: vec![
-                WifiCredential {
-                    ssid: "RT-335-2.4GHz".to_owned(),
-                    password: "13102019".to_owned(),
-                },
-                WifiCredential {
-                    ssid: "YOTA-7931".to_owned(),
-                    password: "55EC2157".to_owned(),
-                },
-            ],
+            // Сети и пароли задаются в `cache/station_config.json` (gitignored)
+            // или через веб-портал; в репозитории секретов нет.
+            wifi_networks: Vec::new(),
             ap_fallback_enabled: true,
             latitude: 58.0105,
             longitude: 56.2502,

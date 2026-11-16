@@ -38,12 +38,9 @@ fn main() {
         }
     }
 
-    // Если файла нет или в нём нет сетей — используем пары по умолчанию,
-    // чтобы прошивка могла подключиться сразу после первой сборки.
-    if networks.is_empty() {
-        networks.push(("RT-335-2.4GHz".to_owned(), "13102019".to_owned()));
-        networks.push(("YOTA-7931".to_owned(), "55EC2157".to_owned()));
-    }
+    // Сети и пароли берутся только из `cache/station_config.json`
+    // (gitignored) и переменных окружения. В репозитории секретов нет:
+    // при отсутствии конфигурации список сетей остаётся пустым.
 
     let mut content = String::from("pub const WIFI_NETWORKS: &[(&str, &str)] = &[\n");
     for (ssid, pass) in &networks {
@@ -64,4 +61,5 @@ fn main() {
 
     println!("cargo:rerun-if-changed=../cache/station_config.json");
     println!("cargo:rerun-if-changed=../core_logic/src/kws.rs");
+    println!("cargo:rerun-if-changed=../core_logic/src/kws_weights.rs");
 }
