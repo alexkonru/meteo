@@ -73,6 +73,9 @@ pub struct FeatureExtractor {
     mel_bins: [f32; NUM_MELS + 2],
     pcen_state: [f32; NUM_MELS],
     pcen_initialized: bool,
+    hann: [f32; FRAME_LEN],
+    twiddle_re: [f32; FFT_SIZE / 2],
+    twiddle_im: [f32; FFT_SIZE / 2],
 }
 
 #[allow(dead_code)]
@@ -87,6 +90,19 @@ impl FeatureExtractor {
             let hz = mel_to_hz(mel);
             *slot = hz * FFT_SIZE as f32 / SAMPLE_RATE as f32;
         }
+        let mut hann = [0.0f32; FRAME_LEN];
+        let denominator = (FRAME_LEN - 1) as f32;
+        for (index, slot) in hann.iter_mut().enumerate() {
+            let angle = 2.0 * core::f32::consts::PI * index as f32 / denominator;
+            *slot = 0.5 - 0.5 * libm::cosf(angle);
+        }
+        let mut twiddle_re = [0.0f32; FFT_SIZE / 2];
+        let mut twiddle_im = [0.0f32; FFT_SIZE / 2];
+        for (index, (re, im)) in twiddle_re.iter_mut().zip(twiddle_im.iter_mut()).enumerate() {
+            let angle = -2.0 * core::f32::consts::PI * index as f32 / FFT_SIZE as f32;
+            *re = libm::cosf(angle);
+            *im = libm::sinf(angle);
+        }
         Self {
             buffer: [0.0; FRAME_LEN],
             filled: 0,
@@ -95,6 +111,9 @@ impl FeatureExtractor {
             mel_bins,
             pcen_state: [0.0; NUM_MELS],
             pcen_initialized: false,
+            hann,
+            twiddle_re,
+            twiddle_im,
         }
     }
 
@@ -152,13 +171,10 @@ impl FeatureExtractor {
 
         let mut re = [0.0f32; FFT_SIZE];
         let mut im = [0.0f32; FFT_SIZE];
-        let denominator = (FRAME_LEN - 1) as f32;
         for (index, slot) in re.iter_mut().take(FRAME_LEN).enumerate() {
-            let angle = 2.0 * core::f32::consts::PI * index as f32 / denominator;
-            let hann = 0.5 - 0.5 * libm::cosf(angle);
-            *slot = self.buffer[index] * hann;
+            *slot = self.buffer[index] * self.hann[index];
         }
-        fft_radix2(&mut re, &mut im);
+        fft_radix2(&mut re, &mut im, &self.twiddle_re, &self.twiddle_im);
 
         let mut power = [0.0f32; FFT_SIZE / 2 + 1];
         for (bin, slot) in power.iter_mut().enumerate() {
@@ -245,7 +261,12 @@ fn mel_to_hz(mel: f32) -> f32 {
 }
 
 /// In-place iterative radix-2 Cooley-Tukey FFT.
-fn fft_radix2(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
+fn fft_radix2(
+    re: &mut [f32; FFT_SIZE],
+    im: &mut [f32; FFT_SIZE],
+    twiddle_re: &[f32; FFT_SIZE / 2],
+    twiddle_im: &[f32; FFT_SIZE / 2],
+) {
     let mut j = 0usize;
     for i in 1..FFT_SIZE {
         let mut bit = FFT_SIZE >> 1;
@@ -262,26 +283,22 @@ fn fft_radix2(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
 
     let mut length = 2usize;
     while length <= FFT_SIZE {
-        let angle = -2.0 * core::f32::consts::PI / length as f32;
-        let step_re = libm::cosf(angle);
-        let step_im = libm::sinf(angle);
         let half = length / 2;
+        let table_stride = FFT_SIZE / length;
         let mut block = 0usize;
         while block < FFT_SIZE {
-            let mut w_re = 1.0f32;
-            let mut w_im = 0.0f32;
             for offset in 0..half {
                 let even = block + offset;
                 let odd = even + half;
+                let table = offset * table_stride;
+                let w_re = twiddle_re[table];
+                let w_im = twiddle_im[table];
                 let v_re = re[odd] * w_re - im[odd] * w_im;
                 let v_im = re[odd] * w_im + im[odd] * w_re;
                 re[odd] = re[even] - v_re;
                 im[odd] = im[even] - v_im;
                 re[even] += v_re;
                 im[even] += v_im;
-                let next_re = w_re * step_re - w_im * step_im;
-                w_im = w_re * step_im + w_im * step_re;
-                w_re = next_re;
             }
             block += length;
         }
