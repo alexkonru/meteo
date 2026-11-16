@@ -352,7 +352,11 @@ impl WakeBuffer {
 /// Interface for the quantised wake-word model.
 pub trait WakeModelTrait {
     /// Posterior probability that the sliding window contains the wake word.
-    fn score(&mut self, features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32;
+    fn score(
+        &mut self,
+        features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES],
+        scratch: &mut NetScratch,
+    ) -> f32;
 
     /// Raw (pre-smoothing) posterior from the most recent evaluation.
     fn raw_score(&self) -> f32 {
@@ -364,6 +368,27 @@ pub trait WakeModelTrait {
 }
 
 const MAX_ACTIVATIONS: usize = CMD_MAX_FRAMES * 64;
+
+/// Reusable int8 activation buffers shared by every network evaluation.
+pub struct NetScratch {
+    first: [i8; MAX_ACTIVATIONS],
+    second: [i8; MAX_ACTIVATIONS],
+}
+
+impl NetScratch {
+    const fn new() -> Self {
+        Self {
+            first: [0; MAX_ACTIVATIONS],
+            second: [0; MAX_ACTIVATIONS],
+        }
+    }
+}
+
+impl Default for NetScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 struct NetSpec {
     channels: [usize; 5],
@@ -427,7 +452,7 @@ fn conv1d_relu(
     let requantize = in_scale * weight_scale / out_scale;
     for time in 0..out_len {
         let base = time * stride;
-        let tap_start = if base < padding { padding - base } else { 0 };
+        let tap_start = padding.saturating_sub(base);
         let tap_end = (in_len + padding).saturating_sub(base).min(kernel);
         for channel in 0..out_channels {
             let mut accumulator = biases[channel];
@@ -458,9 +483,14 @@ fn conv1d_relu(
 ///
 /// Returns the `2 * channels` pooled feature vector in `pooled`, dequantised to
 /// the last layer's real-valued scale.
-fn forward(spec: &NetSpec, input: &[i8], in_len: usize, pooled: &mut [f32; 128]) -> usize {
-    let mut first = [0i8; MAX_ACTIVATIONS];
-    let mut second = [0i8; MAX_ACTIVATIONS];
+fn forward(
+    spec: &NetSpec,
+    input: &[i8],
+    in_len: usize,
+    pooled: &mut [f32; 128],
+    scratch: &mut NetScratch,
+) -> usize {
+    let NetScratch { first, second } = scratch;
 
     let len0 = conv1d_relu(
         input,
@@ -474,10 +504,10 @@ fn forward(spec: &NetSpec, input: &[i8], in_len: usize, pooled: &mut [f32; 128])
         spec.in_scales[0],
         spec.w_scales[0],
         spec.out_scales[0],
-        &mut first,
+        first,
     );
     let len1 = conv1d_relu(
-        &first,
+        first,
         spec.channels[1],
         len0,
         spec.weights[1],
@@ -488,10 +518,10 @@ fn forward(spec: &NetSpec, input: &[i8], in_len: usize, pooled: &mut [f32; 128])
         spec.out_scales[0],
         spec.w_scales[1],
         spec.out_scales[1],
-        &mut second,
+        second,
     );
     let len2 = conv1d_relu(
-        &second,
+        second,
         spec.channels[2],
         len1,
         spec.weights[2],
@@ -502,10 +532,10 @@ fn forward(spec: &NetSpec, input: &[i8], in_len: usize, pooled: &mut [f32; 128])
         spec.out_scales[1],
         spec.w_scales[2],
         spec.out_scales[2],
-        &mut first,
+        first,
     );
     let len3 = conv1d_relu(
-        &first,
+        first,
         spec.channels[3],
         len2,
         spec.weights[3],
@@ -516,7 +546,7 @@ fn forward(spec: &NetSpec, input: &[i8], in_len: usize, pooled: &mut [f32; 128])
         spec.out_scales[2],
         spec.w_scales[3],
         spec.out_scales[3],
-        &mut second,
+        second,
     );
 
     let channels = spec.channels[4];
@@ -544,13 +574,22 @@ pub struct WakeNetModel {
 }
 
 impl WakeNetModel {
-    pub fn probability(features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32 {
+    pub fn probability(
+        features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES],
+        scratch: &mut NetScratch,
+    ) -> f32 {
         let mut flat = [0i8; WAKE_WINDOW_FRAMES * NUM_MELS];
         for (frame, values) in features.iter().enumerate() {
             flat[frame * NUM_MELS..(frame + 1) * NUM_MELS].copy_from_slice(values);
         }
         let mut pooled = [0.0f32; 128];
-        forward(&wake_spec(), &flat, WAKE_WINDOW_FRAMES, &mut pooled);
+        forward(
+            &wake_spec(),
+            &flat,
+            WAKE_WINDOW_FRAMES,
+            &mut pooled,
+            scratch,
+        );
         let feature_len = kws_weights::WAKE_CHANNELS[4] * 2;
         let mut logits = [0.0f32; 2];
         for (class, logit) in logits.iter_mut().enumerate() {
@@ -566,8 +605,12 @@ impl WakeNetModel {
 }
 
 impl WakeModelTrait for WakeNetModel {
-    fn score(&mut self, features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32 {
-        let probability = Self::probability(features);
+    fn score(
+        &mut self,
+        features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES],
+        scratch: &mut NetScratch,
+    ) -> f32 {
+        let probability = Self::probability(features, scratch);
         self.last_raw = probability;
         if self.history_len < self.history.len() {
             self.history[self.history_len] = probability;
@@ -598,7 +641,11 @@ impl WakeModelTrait for WakeNetModel {
 pub struct CommandClassifier;
 
 impl CommandClassifier {
-    pub fn classify(frames: &[[i8; NUM_MELS]], valid_len: usize) -> Option<(&'static str, f32)> {
+    pub fn classify(
+        frames: &[[i8; NUM_MELS]],
+        valid_len: usize,
+        scratch: &mut NetScratch,
+    ) -> Option<(&'static str, f32)> {
         if valid_len == 0 || frames.is_empty() {
             return None;
         }
@@ -608,7 +655,7 @@ impl CommandClassifier {
             flat[frame * NUM_MELS..(frame + 1) * NUM_MELS].copy_from_slice(values);
         }
         let mut pooled = [0.0f32; 128];
-        forward(&command_spec(), &flat, CMD_MAX_FRAMES, &mut pooled);
+        forward(&command_spec(), &flat, CMD_MAX_FRAMES, &mut pooled, scratch);
 
         let feature_len = kws_weights::COMMAND_CHANNELS[4] * 2;
         let classes = kws_weights::COMMAND_LABELS.len();
@@ -667,6 +714,7 @@ pub struct VoicePipeline<M: WakeModelTrait = WakeNetModel> {
     raw_history: [f32; 3],
     speech_active: bool,
     scratch: [FeatureFrame; 8],
+    net_scratch: NetScratch,
     wake_stride: usize,
     wake_counter: usize,
 }
@@ -701,6 +749,7 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
             raw_history: [0.0; 3],
             speech_active: false,
             scratch: [FeatureFrame::silent(); 8],
+            net_scratch: NetScratch::new(),
             wake_stride: 1,
             wake_counter: 0,
         }
@@ -770,8 +819,8 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
 
     /// Classify the captured command. Returns `None` for background/unknown
     /// audio or when the softmax confidence is below the decision threshold.
-    pub fn classify_command(&self) -> Option<(&'static str, f32)> {
-        CommandClassifier::classify(&self.command, self.command_len)
+    pub fn classify_command(&mut self) -> Option<(&'static str, f32)> {
+        CommandClassifier::classify(&self.command, self.command_len, &mut self.net_scratch)
     }
 
     /// Drop the captured command and return to wake-word listening.
@@ -813,7 +862,9 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
                     self.wake_counter += 1;
                     if self.wake_counter >= self.wake_stride {
                         self.wake_counter = 0;
-                        let score = self.model.score(self.wake_buffer.frames());
+                        let score = self
+                            .model
+                            .score(self.wake_buffer.frames(), &mut self.net_scratch);
                         self.last_score = score;
                         self.last_raw = self.model.raw_score();
                         self.raw_history.copy_within(1.., 0);
@@ -868,7 +919,11 @@ mod tests {
     struct AlwaysWake;
 
     impl WakeModelTrait for AlwaysWake {
-        fn score(&mut self, _features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32 {
+        fn score(
+            &mut self,
+            _features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES],
+            _scratch: &mut NetScratch,
+        ) -> f32 {
             1.0
         }
 
@@ -962,7 +1017,8 @@ mod tests {
     fn wake_net_rejects_silence_and_ambient_noise() {
         let silence = [[0i8; NUM_MELS]; WAKE_WINDOW_FRAMES];
         let mut model = WakeNetModel::default();
-        let score = model.score(&silence);
+        let mut scratch = NetScratch::default();
+        let score = model.score(&silence, &mut scratch);
         assert!(
             score < WAKE_DECISION_THRESHOLD,
             "silence scored {score}, expected below {WAKE_DECISION_THRESHOLD}"
@@ -976,7 +1032,7 @@ mod tests {
                 *value = 24 + ((state >> 24) % 7) as i8;
             }
         }
-        let score = model.score(&noise);
+        let score = model.score(&noise, &mut scratch);
         assert!(
             score < WAKE_DECISION_THRESHOLD,
             "ambient noise scored {score}, expected below {WAKE_DECISION_THRESHOLD}"
@@ -985,18 +1041,20 @@ mod tests {
 
     #[test]
     fn command_classifier_rejects_empty_and_silent_windows() {
-        assert!(CommandClassifier::classify(&[], 0).is_none());
+        let mut scratch = NetScratch::default();
+        assert!(CommandClassifier::classify(&[], 0, &mut scratch).is_none());
         let silence = [[0i8; NUM_MELS]; CMD_MAX_FRAMES];
-        assert!(CommandClassifier::classify(&silence, CMD_MAX_FRAMES).is_none());
+        assert!(CommandClassifier::classify(&silence, CMD_MAX_FRAMES, &mut scratch).is_none());
     }
 
     #[test]
     fn wake_model_reset_clears_smoothing_history() {
         let features = [[24i8; NUM_MELS]; WAKE_WINDOW_FRAMES];
         let mut model = WakeNetModel::default();
-        let first = model.score(&features);
+        let mut scratch = NetScratch::default();
+        let first = model.score(&features, &mut scratch);
         model.reset();
-        let second = model.score(&features);
+        let second = model.score(&features, &mut scratch);
         assert!((first - second).abs() < 1.0e-6);
     }
 
