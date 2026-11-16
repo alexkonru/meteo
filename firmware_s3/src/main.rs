@@ -24,6 +24,7 @@ use esp_hal::i2c::master::{Config as I2cConfig, Error as I2cError, I2c};
 use esp_hal::i2s::master::{Channels, Config as I2sConfig, DataFormat, I2s, I2sRx};
 use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::rmt::{Channel, PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator};
+use esp_hal::system::Stack as CoreStack;
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, Uart, UartRx, UartTx};
@@ -31,6 +32,7 @@ use esp_hal::{clock::CpuClock, init, ram, Blocking, Config as HalConfig};
 use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig as WifiStationConfig;
 use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, Interface, WifiController};
+use esp_rtos::embassy::Executor;
 use esp_sync::RawMutex as EspRawMutex;
 use static_cell::StaticCell;
 
@@ -40,6 +42,9 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 static mut UART_TX: Option<UartTx<'static, Blocking>> = None;
+
+static CORE1_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+static CORE1_STACK: StaticCell<CoreStack<{ 32 * 1024 }>> = StaticCell::new();
 
 static LAST_AHT_TEMP: BlockingMutex<EspRawMutex, Cell<f32>> = BlockingMutex::new(Cell::new(0.0));
 static LAST_BMP_TEMP: BlockingMutex<EspRawMutex, Cell<f32>> = BlockingMutex::new(Cell::new(0.0));
@@ -102,10 +107,10 @@ async fn mode_task(mut rx: UartRx<'static, Blocking>) {
 
 /// Continuous I2S capture and DSP/neural pipeline.
 ///
-/// I2S BCLK/WS never stop: the circular DMA is drained on `Core 0`, the INMP441
+/// I2S BCLK/WS never stop: the circular DMA is drained on `Core 1`, the INMP441
 /// DC bias is removed by a one-pole high-pass filter, and every 20 ms block is
-/// fed directly to the wake/command pipeline. The DMA ring stays on `Core 0`:
-/// in esp-hal 1.1.2 moving it to the APP core yields `Late`/`Ok(0)`.
+/// fed directly to the wake/command pipeline. `Core 0` keeps UART, sensors and
+/// Wi-Fi/network work so audio processing cannot delay them.
 #[embassy_executor::task]
 async fn mic_task(
     mut mic_rx: I2sRx<'static, Blocking>,
@@ -896,7 +901,17 @@ async fn main(spawner: Spawner) -> ! {
         .with_ws(peripherals.GPIO42)
         .with_din(peripherals.GPIO2)
         .build(mic_descriptors);
-    spawner.spawn(mic_task(mic_rx, mic_buffer).unwrap());
+    esp_rtos::start_second_core(
+        peripherals.CPU_CTRL,
+        software_interrupt.software_interrupt1,
+        CORE1_STACK.init(CoreStack::new()),
+        move || {
+            let executor = CORE1_EXECUTOR.init(Executor::new());
+            executor.run(|spawner| {
+                spawner.spawn(mic_task(mic_rx, mic_buffer).unwrap());
+            });
+        },
+    );
 
     let mut sda = Flex::new(peripherals.GPIO4);
     let mut scl = Flex::new(peripherals.GPIO5);
