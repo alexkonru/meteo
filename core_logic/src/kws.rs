@@ -5,6 +5,9 @@
 // file is compiled into the ESP32-S3 firmware (via a build-script copy) and into
 // the host-side `core_logic` crate, so it must not reference `std` or `alloc`.
 
+#[path = "kws_weights.rs"]
+mod kws_weights;
+
 pub const SAMPLE_RATE: usize = 16_000;
 /// 30 ms analysis window.
 pub const FRAME_LEN: usize = 480;
@@ -32,13 +35,17 @@ pub const PCEN_SCALE: f32 = 40.0;
 /// Energy kept as a guard so a silent band does not produce a constant value.
 pub const PCEN_EPSILON: f32 = 1.0e-12;
 
-/// Model score above which the pipeline leaves `ListeningWakeWord`.
+/// Raw model score above which the pipeline may leave `ListeningWakeWord`.
 pub const WAKE_DECISION_THRESHOLD: f32 = 0.62;
-/// Mel bands above ~3.5 kHz used for the `С-` fricative onset.
-pub const FRICATIVE_BAND_START: usize = 24;
-/// Voiced vowel bands (`-НО-`, `-И-`) used for syllable tracking.
-pub const SYLLABLE_BAND_START: usize = 4;
-pub const SYLLABLE_BAND_END: usize = 22;
+/// Secondary raw threshold: two of the last three checks must exceed it.
+pub const WAKE_MEDIUM_THRESHOLD: f32 = 0.45;
+/// Alternative trigger: mean of the last two raw scores.
+pub const WAKE_AVERAGE_THRESHOLD: f32 = 0.55;
+/// Minimum softmax confidence for a captured command.
+pub const COMMAND_DECISION_THRESHOLD: f32 = 0.55;
+/// Frames skipped after activation so the acknowledgement does not become
+/// part of the command (30 frames = 600 ms).
+pub const CMD_WAKE_ACK_DELAY_FRAMES: usize = 30;
 
 /// A single analysed frame: quantised PCEN mel features plus raw energy for VAD.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +75,7 @@ pub struct FeatureExtractor {
     pcen_initialized: bool,
 }
 
+#[allow(dead_code)]
 impl FeatureExtractor {
     pub fn new(gain_db: f32) -> Self {
         let mut mel_bins = [0.0f32; NUM_MELS + 2];
@@ -324,180 +332,293 @@ impl WakeBuffer {
     }
 }
 
-/// Interface for the future quantised TC-ResNet8 wake-word model.
+/// Interface for the quantised wake-word model.
 pub trait WakeModelTrait {
-    fn score(&self, features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32;
+    /// Posterior probability that the sliding window contains the wake word.
+    fn score(&mut self, features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32;
+
+    /// Raw (pre-smoothing) posterior from the most recent evaluation.
+    fn raw_score(&self) -> f32 {
+        0.0
+    }
+
+    /// Clears temporal smoothing state when the pipeline returns to listening.
+    fn reset(&mut self) {}
 }
 
-/// Lightweight phonetic detector for «си-но́п-тик».
-///
-/// The word is modelled as a high-frequency fricative `С-` followed by three
-/// voiced bursts (`-И-`, `-О́-`, `-И-`) separated by short closures. A bank of
-/// triangular templates is correlated with the smoothed low-band envelope; the
-/// best match is combined with the prominence of the fricative onset. The score
-/// is scale-invariant because it operates on PCEN-normalised mel features.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SyllabicWakeModel;
+const MAX_ACTIVATIONS: usize = CMD_MAX_FRAMES * 64;
 
-impl WakeModelTrait for SyllabicWakeModel {
-    fn score(&self, features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32 {
-        let mut low_raw = [0.0f32; WAKE_WINDOW_FRAMES];
-        let mut high_raw = [0.0f32; WAKE_WINDOW_FRAMES];
-        for frame in 0..WAKE_WINDOW_FRAMES {
-            low_raw[frame] = band_mean(features, frame, SYLLABLE_BAND_START, SYLLABLE_BAND_END);
-            high_raw[frame] = band_mean(features, frame, FRICATIVE_BAND_START, NUM_MELS);
-        }
+struct NetSpec {
+    channels: [usize; 5],
+    kernels: [usize; 4],
+    strides: [usize; 4],
+    weights: [&'static [i8]; 4],
+    biases: [&'static [i32]; 4],
+    in_scales: [f32; 4],
+    w_scales: [f32; 4],
+    out_scales: [f32; 4],
+}
 
-        // 3-tap smoothing suppresses single-frame noise spikes.
-        let mut low = [0.0f32; WAKE_WINDOW_FRAMES];
-        let mut high = [0.0f32; WAKE_WINDOW_FRAMES];
-        for frame in 0..WAKE_WINDOW_FRAMES {
-            let previous = frame.saturating_sub(1);
-            let next = if frame + 1 < WAKE_WINDOW_FRAMES {
-                frame + 1
-            } else {
-                frame
-            };
-            low[frame] = (low_raw[previous] + low_raw[frame] + low_raw[next]) / 3.0;
-            high[frame] = (high_raw[previous] + high_raw[frame] + high_raw[next]) / 3.0;
-        }
+fn wake_spec() -> NetSpec {
+    NetSpec {
+        channels: kws_weights::WAKE_CHANNELS,
+        kernels: kws_weights::WAKE_KERNELS,
+        strides: kws_weights::WAKE_STRIDES,
+        weights: kws_weights::WAKE_WEIGHTS,
+        biases: kws_weights::WAKE_BIASES,
+        in_scales: kws_weights::WAKE_IN_SCALES,
+        w_scales: kws_weights::WAKE_W_SCALES,
+        out_scales: kws_weights::WAKE_OUT_SCALES,
+    }
+}
 
-        let mut low_sum = 0.0f32;
-        let mut high_sum = 0.0f32;
-        let mut low_min = low[0];
-        let mut low_max = low[0];
-        for frame in 0..WAKE_WINDOW_FRAMES {
-            low_sum += low[frame];
-            high_sum += high[frame];
-            low_min = low_min.min(low[frame]);
-            low_max = low_max.max(low[frame]);
-        }
-        let low_mean = low_sum / WAKE_WINDOW_FRAMES as f32;
-        let high_mean = high_sum / WAKE_WINDOW_FRAMES as f32;
-        let contrast = low_max - low_min;
-        if contrast < 18.0 {
-            return 0.0;
-        }
+fn command_spec() -> NetSpec {
+    NetSpec {
+        channels: kws_weights::COMMAND_CHANNELS,
+        kernels: kws_weights::COMMAND_KERNELS,
+        strides: kws_weights::COMMAND_STRIDES,
+        weights: kws_weights::COMMAND_WEIGHTS,
+        biases: kws_weights::COMMAND_BIASES,
+        in_scales: kws_weights::COMMAND_IN_SCALES,
+        w_scales: kws_weights::COMMAND_W_SCALES,
+        out_scales: kws_weights::COMMAND_OUT_SCALES,
+    }
+}
 
-        let mut centered = [0.0f32; WAKE_WINDOW_FRAMES];
-        for frame in 0..WAKE_WINDOW_FRAMES {
-            centered[frame] = low[frame] - low_mean;
-        }
+fn conv_out_len(input_len: usize, kernel: usize, stride: usize) -> usize {
+    let padding = kernel / 2;
+    (input_len + 2 * padding - kernel) / stride + 1
+}
 
-        let mut best_score = 0.0f32;
-        // «си-ноп-тик» длится 450–850 мс, т.е. 22–42 кадра при шаге 20 мс.
-        for length in 22..=42usize {
-            let denominator = (length - 1) as f32;
-            let mut template = [0.0f32; 42];
-            let mut template_mean = 0.0f32;
-            for (offset, slot) in template.iter_mut().take(length).enumerate() {
-                let x = offset as f32 / denominator;
-                *slot =
-                    hump(x, 0.18, 0.12) + 0.95 * hump(x, 0.50, 0.16) + 0.85 * hump(x, 0.82, 0.12);
-                template_mean += *slot;
-            }
-            template_mean /= length as f32;
-            let mut template_norm = 0.0f32;
-            for slot in template.iter_mut().take(length) {
-                *slot -= template_mean;
-                template_norm += *slot * *slot;
-            }
-            let template_norm = libm::sqrtf(template_norm);
-            if template_norm <= 1.0e-6 {
-                continue;
-            }
-
-            for start in 0..=(WAKE_WINDOW_FRAMES - length) {
-                // Fricative `С-` must precede the first voiced burst.
-                let onset_from = start.saturating_sub(3);
-                let onset_to = (start + 10).min(WAKE_WINDOW_FRAMES);
-                let mut high_peak = f32::NEG_INFINITY;
-                let mut high_at = onset_from;
-                for (offset, value) in high[onset_from..onset_to].iter().enumerate() {
-                    if *value > high_peak {
-                        high_peak = *value;
-                        high_at = onset_from + offset;
-                    }
-                }
-                let onset_prominence = high_peak - high_mean;
-                if onset_prominence < 2.0 || high_peak - low[high_at] < 1.0 {
-                    continue;
-                }
-
-                let mut segment_mean = 0.0f32;
-                for offset in 0..length {
-                    segment_mean += centered[start + offset];
-                }
-                segment_mean /= length as f32;
-
-                let mut dot = 0.0f32;
-                let mut segment_norm = 0.0f32;
-                let mut segment_low_sum = 0.0f32;
-                for offset in 0..length {
-                    segment_low_sum += low[start + offset];
-                    let value = centered[start + offset] - segment_mean;
-                    dot += value * template[offset];
-                    segment_norm += value * value;
-                }
-                segment_norm = libm::sqrtf(segment_norm);
-                if segment_norm <= 1.0e-6 {
-                    continue;
-                }
-                let correlation = dot / (segment_norm * template_norm);
-                if correlation <= 0.0 {
-                    continue;
-                }
-
-                // The wake word is normally surrounded by silence. Reject a
-                // matching three-syllable fragment buried in continuous speech.
-                if length < WAKE_WINDOW_FRAMES {
-                    let outside_count = (WAKE_WINDOW_FRAMES - length) as f32;
-                    let outside_mean = (low_sum - segment_low_sum) / outside_count;
-                    if outside_mean > low_min + 0.45 * contrast {
+#[allow(clippy::too_many_arguments)]
+fn conv1d_relu(
+    input: &[i8],
+    in_channels: usize,
+    in_len: usize,
+    weights: &[i8],
+    biases: &[i32],
+    out_channels: usize,
+    kernel: usize,
+    stride: usize,
+    in_scale: f32,
+    weight_scale: f32,
+    out_scale: f32,
+    out: &mut [i8],
+) -> usize {
+    let out_len = conv_out_len(in_len, kernel, stride);
+    let padding = kernel / 2;
+    let requantize = in_scale * weight_scale / out_scale;
+    for time in 0..out_len {
+        for channel in 0..out_channels {
+            let mut accumulator = biases[channel];
+            for input_channel in 0..in_channels {
+                let weight_base = (channel * in_channels + input_channel) * kernel;
+                for tap in 0..kernel {
+                    let source = time * stride + tap;
+                    if source < padding {
                         continue;
                     }
-                }
-
-                let onset_score = ((onset_prominence - 2.0) / 10.0).clamp(0.0, 1.0);
-                let score = 0.68 * correlation.min(1.0) + 0.32 * onset_score;
-                if score > best_score {
-                    best_score = score;
+                    let source = source - padding;
+                    if source >= in_len {
+                        continue;
+                    }
+                    accumulator += input[source * in_channels + input_channel] as i32
+                        * weights[weight_base + tap] as i32;
                 }
             }
+            let scaled = accumulator as f32 * requantize;
+            out[time * out_channels + channel] = if scaled >= 127.0 {
+                127
+            } else if scaled <= 0.0 {
+                0
+            } else {
+                (scaled + 0.5) as i8
+            };
         }
+    }
+    out_len
+}
 
-        if best_score < 0.35 {
-            return 0.0;
+/// Runs the four quantised convolutions and average+max global pooling.
+///
+/// Returns the `2 * channels` pooled feature vector in `pooled`, dequantised to
+/// the last layer's real-valued scale.
+fn forward(spec: &NetSpec, input: &[i8], in_len: usize, pooled: &mut [f32; 128]) -> usize {
+    let mut first = [0i8; MAX_ACTIVATIONS];
+    let mut second = [0i8; MAX_ACTIVATIONS];
+
+    let len0 = conv1d_relu(
+        input,
+        spec.channels[0],
+        in_len,
+        spec.weights[0],
+        spec.biases[0],
+        spec.channels[1],
+        spec.kernels[0],
+        spec.strides[0],
+        spec.in_scales[0],
+        spec.w_scales[0],
+        spec.out_scales[0],
+        &mut first,
+    );
+    let len1 = conv1d_relu(
+        &first,
+        spec.channels[1],
+        len0,
+        spec.weights[1],
+        spec.biases[1],
+        spec.channels[2],
+        spec.kernels[1],
+        spec.strides[1],
+        spec.out_scales[0],
+        spec.w_scales[1],
+        spec.out_scales[1],
+        &mut second,
+    );
+    let len2 = conv1d_relu(
+        &second,
+        spec.channels[2],
+        len1,
+        spec.weights[2],
+        spec.biases[2],
+        spec.channels[3],
+        spec.kernels[2],
+        spec.strides[2],
+        spec.out_scales[1],
+        spec.w_scales[2],
+        spec.out_scales[2],
+        &mut first,
+    );
+    let len3 = conv1d_relu(
+        &first,
+        spec.channels[3],
+        len2,
+        spec.weights[3],
+        spec.biases[3],
+        spec.channels[4],
+        spec.kernels[3],
+        spec.strides[3],
+        spec.out_scales[2],
+        spec.w_scales[3],
+        spec.out_scales[3],
+        &mut second,
+    );
+
+    let channels = spec.channels[4];
+    let scale = spec.out_scales[3];
+    for channel in 0..channels {
+        let mut sum = 0.0f32;
+        let mut peak = 0.0f32;
+        for time in 0..len3 {
+            let value = second[time * channels + channel] as f32;
+            sum += value;
+            peak = peak.max(value);
         }
-        best_score
+        pooled[channel] = sum / len3 as f32 * scale;
+        pooled[channels + channel] = peak * scale;
+    }
+    len3
+}
+
+/// TC-ResNet-style int8 wake-word model with three-window posterior smoothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WakeNetModel {
+    history: [f32; 3],
+    history_len: usize,
+    last_raw: f32,
+}
+
+impl WakeNetModel {
+    pub fn probability(features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32 {
+        let mut flat = [0i8; WAKE_WINDOW_FRAMES * NUM_MELS];
+        for (frame, values) in features.iter().enumerate() {
+            flat[frame * NUM_MELS..(frame + 1) * NUM_MELS].copy_from_slice(values);
+        }
+        let mut pooled = [0.0f32; 128];
+        forward(&wake_spec(), &flat, WAKE_WINDOW_FRAMES, &mut pooled);
+        let feature_len = kws_weights::WAKE_CHANNELS[4] * 2;
+        let mut logits = [0.0f32; 2];
+        for (class, logit) in logits.iter_mut().enumerate() {
+            let mut value = kws_weights::WAKE_FC_BIAS[class];
+            for (channel, feature) in pooled.iter().take(feature_len).enumerate() {
+                value += feature * kws_weights::WAKE_FC_WEIGHTS[class * feature_len + channel];
+            }
+            *logit = value;
+        }
+        let difference = logits[1] - logits[0];
+        1.0 / (1.0 + libm::expf(-difference))
     }
 }
 
-fn band_mean(
-    features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES],
-    frame: usize,
-    start: usize,
-    end: usize,
-) -> f32 {
-    let mut sum = 0.0f32;
-    let mut count = 0usize;
-    for value in &features[frame][start..end] {
-        sum += *value as f32 + 128.0;
-        count += 1;
+impl WakeModelTrait for WakeNetModel {
+    fn score(&mut self, features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32 {
+        let probability = Self::probability(features);
+        self.last_raw = probability;
+        if self.history_len < self.history.len() {
+            self.history[self.history_len] = probability;
+            self.history_len += 1;
+        } else {
+            self.history.copy_within(1.., 0);
+            self.history[self.history.len() - 1] = probability;
+        }
+        let mut sum = 0.0f32;
+        for value in self.history.iter().take(self.history_len) {
+            sum += *value;
+        }
+        sum / self.history_len as f32
     }
-    if count == 0 {
-        return 0.0;
+
+    fn raw_score(&self) -> f32 {
+        self.last_raw
     }
-    sum / count as f32
+
+    fn reset(&mut self) {
+        self.history = [0.0; 3];
+        self.history_len = 0;
+        self.last_raw = 0.0;
+    }
 }
 
-/// Triangular bump used to build the syllable template.
-fn hump(x: f32, center: f32, half_width: f32) -> f32 {
-    let distance = libm::fabsf(x - center);
-    if distance >= half_width {
-        0.0
-    } else {
-        1.0 - distance / half_width
+/// Int8 command classifier over the captured `CMD_MAX_FRAMES × NUM_MELS` window.
+pub struct CommandClassifier;
+
+impl CommandClassifier {
+    pub fn classify(frames: &[[i8; NUM_MELS]], valid_len: usize) -> Option<(&'static str, f32)> {
+        if valid_len == 0 || frames.is_empty() {
+            return None;
+        }
+        let mut flat = [0i8; CMD_MAX_FRAMES * NUM_MELS];
+        let take = valid_len.min(CMD_MAX_FRAMES).min(frames.len());
+        for (frame, values) in frames.iter().take(take).enumerate() {
+            flat[frame * NUM_MELS..(frame + 1) * NUM_MELS].copy_from_slice(values);
+        }
+        let mut pooled = [0.0f32; 128];
+        forward(&command_spec(), &flat, CMD_MAX_FRAMES, &mut pooled);
+
+        let feature_len = kws_weights::COMMAND_CHANNELS[4] * 2;
+        let classes = kws_weights::COMMAND_LABELS.len();
+        let mut logits = [0.0f32; 16];
+        let mut best = 0usize;
+        for class in 0..classes {
+            let mut value = kws_weights::COMMAND_FC_BIAS[class];
+            for (channel, feature) in pooled.iter().take(feature_len).enumerate() {
+                value += feature * kws_weights::COMMAND_FC_WEIGHTS[class * feature_len + channel];
+            }
+            logits[class] = value;
+            if value > logits[best] {
+                best = class;
+            }
+        }
+        let mut sum = 0.0f32;
+        for logit in logits.iter().take(classes) {
+            sum += libm::expf(logit - logits[best]);
+        }
+        let confidence = 1.0 / sum;
+        let unknown = kws_weights::COMMAND_LABELS.len() - 1;
+        if best == unknown || confidence < COMMAND_DECISION_THRESHOLD {
+            return None;
+        }
+        Some((kws_weights::COMMAND_LABELS[best], confidence))
     }
 }
 
@@ -515,27 +636,38 @@ pub struct PipelineEvents {
 }
 
 /// End-to-end streaming pipeline: wake-word listening, command capture and VAD.
-pub struct VoicePipeline<M: WakeModelTrait = SyllabicWakeModel> {
+pub struct VoicePipeline<M: WakeModelTrait = WakeNetModel> {
     extractor: FeatureExtractor,
     model: M,
     state: VoicePipelineState,
     wake_buffer: WakeBuffer,
     command: [[i8; NUM_MELS]; CMD_MAX_FRAMES],
     command_len: usize,
+    skip_frames: usize,
     speech_started: bool,
     silence_frames: usize,
     energy_floor: f32,
     last_score: f32,
+    last_raw: f32,
+    raw_history: [f32; 3],
     speech_active: bool,
     scratch: [FeatureFrame; 8],
+    wake_stride: usize,
+    wake_counter: usize,
 }
 
-impl VoicePipeline<SyllabicWakeModel> {
+impl VoicePipeline<WakeNetModel> {
     pub fn new(gain_db: f32) -> Self {
-        Self::with_model(gain_db, SyllabicWakeModel)
+        Self::with_model(gain_db, WakeNetModel::default())
+    }
+
+    pub fn set_wake_stride(&mut self, stride: usize) {
+        self.wake_stride = stride.max(1);
+        self.wake_counter = 0;
     }
 }
 
+#[allow(dead_code)]
 impl<M: WakeModelTrait> VoicePipeline<M> {
     pub fn with_model(gain_db: f32, model: M) -> Self {
         Self {
@@ -545,12 +677,17 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
             wake_buffer: WakeBuffer::new(),
             command: [[0; NUM_MELS]; CMD_MAX_FRAMES],
             command_len: 0,
+            skip_frames: 0,
             speech_started: false,
             silence_frames: 0,
             energy_floor: 1.0e-5,
             last_score: 0.0,
+            last_raw: 0.0,
+            raw_history: [0.0; 3],
             speech_active: false,
             scratch: [FeatureFrame::silent(); 8],
+            wake_stride: 1,
+            wake_counter: 0,
         }
     }
 
@@ -561,6 +698,10 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
     /// Last wake-model score (useful for diagnostics and threshold tuning).
     pub fn last_score(&self) -> f32 {
         self.last_score
+    }
+
+    pub fn last_raw_score(&self) -> f32 {
+        self.last_raw
     }
 
     /// Whether the current frame is above the adaptive VAD threshold.
@@ -603,8 +744,19 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
         self.command_len
     }
 
+    /// Whether any speech was detected while the command window was captured.
+    pub fn command_had_speech(&self) -> bool {
+        self.speech_started
+    }
+
     pub fn command_frames(&self) -> &[[i8; NUM_MELS]] {
         &self.command[..self.command_len]
+    }
+
+    /// Classify the captured command. Returns `None` for background/unknown
+    /// audio or when the softmax confidence is below the decision threshold.
+    pub fn classify_command(&self) -> Option<(&'static str, f32)> {
+        CommandClassifier::classify(&self.command, self.command_len)
     }
 
     /// Drop the captured command and return to wake-word listening.
@@ -612,13 +764,20 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
         self.state = VoicePipelineState::ListeningWakeWord;
         self.wake_buffer.clear();
         self.command_len = 0;
+        self.skip_frames = 0;
         self.speech_started = false;
         self.silence_frames = 0;
+        self.model.reset();
+        self.last_score = 0.0;
+        self.last_raw = 0.0;
+        self.raw_history = [0.0; 3];
+        self.wake_counter = 0;
     }
 
     fn begin_capture(&mut self) {
         self.state = VoicePipelineState::CapturingCommand;
         self.command_len = 0;
+        self.skip_frames = CMD_WAKE_ACK_DELAY_FRAMES;
         self.speech_started = false;
         self.silence_frames = 0;
         self.wake_buffer.clear();
@@ -636,15 +795,34 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
             VoicePipelineState::ListeningWakeWord => {
                 self.wake_buffer.push(&frame.mel);
                 if self.wake_buffer.is_full() {
-                    let score = self.model.score(self.wake_buffer.frames());
-                    self.last_score = score;
-                    if score >= WAKE_DECISION_THRESHOLD {
-                        self.begin_capture();
-                        events.wake_word = true;
+                    self.wake_counter += 1;
+                    if self.wake_counter >= self.wake_stride {
+                        self.wake_counter = 0;
+                        let score = self.model.score(self.wake_buffer.frames());
+                        self.last_score = score;
+                        self.last_raw = self.model.raw_score();
+                        self.raw_history.copy_within(1.., 0);
+                        self.raw_history[2] = self.last_raw;
+                        let medium = self
+                            .raw_history
+                            .iter()
+                            .filter(|value| **value >= WAKE_MEDIUM_THRESHOLD)
+                            .count();
+                        let average_two = (self.raw_history[1] + self.raw_history[2]) * 0.5;
+                        if (self.last_raw >= WAKE_DECISION_THRESHOLD && medium >= 2)
+                            || average_two >= WAKE_AVERAGE_THRESHOLD
+                        {
+                            self.begin_capture();
+                            events.wake_word = true;
+                        }
                     }
                 }
             }
             VoicePipelineState::CapturingCommand => {
+                if self.skip_frames > 0 {
+                    self.skip_frames -= 1;
+                    return;
+                }
                 if self.command_len < CMD_MAX_FRAMES {
                     self.command[self.command_len] = frame.mel;
                     self.command_len += 1;
@@ -675,7 +853,11 @@ mod tests {
     struct AlwaysWake;
 
     impl WakeModelTrait for AlwaysWake {
-        fn score(&self, _features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32 {
+        fn score(&mut self, _features: &[[i8; NUM_MELS]; WAKE_WINDOW_FRAMES]) -> f32 {
+            1.0
+        }
+
+        fn raw_score(&self) -> f32 {
             1.0
         }
     }
@@ -762,33 +944,45 @@ mod tests {
     }
 
     #[test]
-    fn syllabic_model_reacts_to_three_syllable_pattern() {
-        let mut features = [[0i8; NUM_MELS]; WAKE_WINDOW_FRAMES];
-        for value in &mut features[1][FRICATIVE_BAND_START..] {
-            *value = 40;
-        }
-        for frame in [8usize, 20, 32] {
-            for offset in 0..4 {
-                for value in &mut features[frame + offset][SYLLABLE_BAND_START..SYLLABLE_BAND_END] {
-                    *value = 35;
-                }
-            }
-        }
-        assert!(SyllabicWakeModel.score(&features) >= WAKE_DECISION_THRESHOLD);
-
+    fn wake_net_rejects_silence_and_ambient_noise() {
         let silence = [[0i8; NUM_MELS]; WAKE_WINDOW_FRAMES];
-        assert!(SyllabicWakeModel.score(&silence) < WAKE_DECISION_THRESHOLD);
+        let mut model = WakeNetModel::default();
+        let score = model.score(&silence);
+        assert!(
+            score < WAKE_DECISION_THRESHOLD,
+            "silence scored {score}, expected below {WAKE_DECISION_THRESHOLD}"
+        );
 
-        // Uniform low-level noise must not look like a three-syllable word.
         let mut noise = [[0i8; NUM_MELS]; WAKE_WINDOW_FRAMES];
         let mut state = 0x1234_5678u32;
         for frame in &mut noise {
             for value in frame {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                *value = ((state >> 24) % 13) as i8 - 6;
+                *value = 24 + ((state >> 24) % 7) as i8;
             }
         }
-        assert!(SyllabicWakeModel.score(&noise) < WAKE_DECISION_THRESHOLD);
+        let score = model.score(&noise);
+        assert!(
+            score < WAKE_DECISION_THRESHOLD,
+            "ambient noise scored {score}, expected below {WAKE_DECISION_THRESHOLD}"
+        );
+    }
+
+    #[test]
+    fn command_classifier_rejects_empty_and_silent_windows() {
+        assert!(CommandClassifier::classify(&[], 0).is_none());
+        let silence = [[0i8; NUM_MELS]; CMD_MAX_FRAMES];
+        assert!(CommandClassifier::classify(&silence, CMD_MAX_FRAMES).is_none());
+    }
+
+    #[test]
+    fn wake_model_reset_clears_smoothing_history() {
+        let features = [[24i8; NUM_MELS]; WAKE_WINDOW_FRAMES];
+        let mut model = WakeNetModel::default();
+        let first = model.score(&features);
+        model.reset();
+        let second = model.score(&features);
+        assert!((first - second).abs() < 1.0e-6);
     }
 
     #[test]
@@ -803,8 +997,9 @@ mod tests {
         assert!(events.wake_word);
         assert_eq!(pipeline.state(), VoicePipelineState::CapturingCommand);
 
-        // Continue speaking for ~100 ms, then stay silent long enough for VAD.
-        let mut speech = [0i16; 1_600];
+        // Speak through the 600 ms acknowledgement guard and then stay silent
+        // long enough for VAD to finish the command.
+        let mut speech = [0i16; 14_000];
         fill_tone(&mut speech, 700.0, 8_000.0);
         let events = pipeline.process(&speech);
         assert!(!events.command_ready);

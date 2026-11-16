@@ -100,10 +100,12 @@ async fn mode_task(mut rx: UartRx<'static, Blocking>) {
     }
 }
 
-/// Core 1 runs the continuous I2S capture and the DSP/neural pipeline.
-/// I2S BCLK/WS never stop: circular DMA is drained in this loop, the INMP441
+/// Continuous I2S capture and DSP/neural pipeline.
+///
+/// I2S BCLK/WS never stop: the circular DMA is drained on `Core 0`, the INMP441
 /// DC bias is removed by a one-pole high-pass filter, and every 20 ms block is
-/// fed directly to the wake/command pipeline.
+/// fed directly to the wake/command pipeline. The DMA ring stays on `Core 0`:
+/// in esp-hal 1.1.2 moving it to the APP core yields `Late`/`Ok(0)`.
 #[embassy_executor::task]
 async fn mic_task(
     mut mic_rx: I2sRx<'static, Blocking>,
@@ -216,8 +218,9 @@ async fn mic_task(
                     VOICE_BLOCKS.fetch_add(1, Ordering::Relaxed);
                     if events.wake_word {
                         uart_println(format_args!("WAKE_WORD detected! score={:.2}", score));
-                        let _ = SENSOR_CHANNEL
-                            .try_send(String::from("VOICE_EVENT:{\"event\":\"wake_word\"}"));
+                        let payload = String::from("VOICE_EVENT:{\"event\":\"wake_word\"}");
+                        uart_println(format_args!("{}", payload));
+                        let _ = SENSOR_CHANNEL.try_send(payload);
                     }
                     if events.command_ready {
                         let frames = pipeline.command_len();
@@ -240,6 +243,7 @@ async fn mic_task(
                             uart_println(format_args!("VOICE_CMD not heard"));
                             payload.push_str("VOICE_EVENT:{\"event\":\"not_heard\"}");
                         }
+                        uart_println(format_args!("{}", payload));
                         let _ = SENSOR_CHANNEL.try_send(payload);
                         pipeline.reset_to_listening();
                     }
@@ -273,7 +277,6 @@ const UDP_PORT: u16 = 4210;
 
 include!(concat!(env!("OUT_DIR"), "/wifi_networks.rs"));
 
-#[allow(dead_code)]
 mod kws;
 
 static WIFI_STATUS: AtomicU8 = AtomicU8::new(0);
@@ -590,46 +593,6 @@ fn read_bmp280_calibration(
         dig_p8: dig_p8 as f64,
         dig_p9: dig_p9 as f64,
     })
-}
-
-#[allow(dead_code)]
-fn compute_mic_stats(buf: &[u8]) -> (f64, u32, f64) {
-    let mut sum: f64 = 0.0;
-    let mut count: u32 = 0;
-
-    // 1-й проход: выбираем левый канал (первые 4 байта каждого 8-байтного стерео-фрейма),
-    // сдвигаем значащие 24 бита INMP441 (>> 8) и ищем постоянную составляющую (DC offset)
-    for frame in buf.chunks_exact(8) {
-        let left_raw = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> 8;
-        sum += left_raw as f64;
-        count += 1;
-    }
-    if count == 0 {
-        return (0.0, 0, -120.0);
-    }
-    let dc = sum / (count as f64);
-
-    // 2-й проход: убираем DC offset, считаем пик и сумму квадратов
-    let mut peak: u32 = 0;
-    let mut sum_sq: f64 = 0.0;
-    for frame in buf.chunks_exact(8) {
-        let left_raw = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> 8;
-        let centered = (left_raw as f64) - dc;
-        let abs_val = if centered < 0.0 { -centered } else { centered };
-        let abs_u32 = abs_val as u32;
-        if abs_u32 > peak {
-            peak = abs_u32;
-        }
-        sum_sq += centered * centered;
-    }
-
-    let rms = libm::sqrt(sum_sq / (count as f64));
-    let db = if rms > 1.0 {
-        20.0 * libm::log10(rms / 8_388_608.0)
-    } else {
-        -120.0
-    };
-    (rms, peak, db)
 }
 
 type LedChannel<'a> = Channel<'a, Blocking, Tx>;
