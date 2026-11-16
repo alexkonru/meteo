@@ -177,18 +177,18 @@ async fn mic_task(
                         VOICE_BLOCK_GAP_US_MAX.fetch_max(gap, Ordering::Relaxed);
                     }
                     last_block_start = Some(block_start);
-                    let mean =
-                        mono.iter().map(|&sample| sample as f64).sum::<f64>() / mono.len() as f64;
-                    let rms = libm::sqrt(
-                        mono.iter()
-                            .map(|&sample| {
-                                let centered = sample as f64 - mean;
-                                centered * centered
-                            })
-                            .sum::<f64>()
-                            / mono.len() as f64,
-                    );
-                    MIC_RMS_BITS.store((rms as f32).to_bits(), Ordering::Relaxed);
+                    let mut sum = 0i64;
+                    for &sample in &mono {
+                        sum += sample as i64;
+                    }
+                    let mean = (sum / mono.len() as i64) as i32;
+                    let mut sum_squared = 0i64;
+                    for &sample in &mono {
+                        let deviation = sample as i32 - mean;
+                        sum_squared += (deviation * deviation) as i64;
+                    }
+                    let rms = libm::sqrtf(sum_squared as f32 / mono.len() as f32);
+                    MIC_RMS_BITS.store(rms.to_bits(), Ordering::Relaxed);
 
                     if MIC_MODE.load(Ordering::Relaxed) == MIC_MODE_PCM_DUMP {
                         let sequence = PCM_SEQ.fetch_add(1, Ordering::Relaxed);
