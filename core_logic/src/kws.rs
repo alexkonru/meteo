@@ -426,21 +426,19 @@ fn conv1d_relu(
     let padding = kernel / 2;
     let requantize = in_scale * weight_scale / out_scale;
     for time in 0..out_len {
+        let base = time * stride;
+        let tap_start = if base < padding { padding - base } else { 0 };
+        let tap_end = (in_len + padding).saturating_sub(base).min(kernel);
         for channel in 0..out_channels {
             let mut accumulator = biases[channel];
-            for input_channel in 0..in_channels {
-                let weight_base = (channel * in_channels + input_channel) * kernel;
-                for tap in 0..kernel {
-                    let source = time * stride + tap;
-                    if source < padding {
-                        continue;
+            if tap_start < tap_end {
+                for input_channel in 0..in_channels {
+                    let weight_base = (channel * in_channels + input_channel) * kernel;
+                    for tap in tap_start..tap_end {
+                        let source = base + tap - padding;
+                        accumulator += input[source * in_channels + input_channel] as i32
+                            * weights[weight_base + tap] as i32;
                     }
-                    let source = source - padding;
-                    if source >= in_len {
-                        continue;
-                    }
-                    accumulator += input[source * in_channels + input_channel] as i32
-                        * weights[weight_base + tap] as i32;
                 }
             }
             let scaled = accumulator as f32 * requantize;
