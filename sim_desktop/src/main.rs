@@ -223,19 +223,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let live = Arc::new(Mutex::new(live_sensors));
-    if let Some(serial_path) = config.serial_path.clone() {
-        spawn_serial_reader(serial_path, config.serial_baud, Arc::clone(&live));
-    }
     let pending_voice: Arc<Mutex<VecDeque<VoiceEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
-    if config.serve_port.is_some() {
-        let voice_data_dir = config.data_dir.clone();
-        let voice_config = station_config.borrow().clone();
-        spawn_udp_listener(
+    if let Some(serial_path) = config.serial_path.clone() {
+        spawn_serial_reader(
+            serial_path,
+            config.serial_baud,
             Arc::clone(&live),
-            voice_data_dir,
-            voice_config,
             Arc::clone(&pending_voice),
         );
+    }
+    if config.serve_port.is_some() {
+        spawn_udp_listener(Arc::clone(&live), Arc::clone(&pending_voice));
     }
 
     let port = config.serve_port.unwrap_or(8080);
@@ -819,7 +817,7 @@ fn handle_request(
                 let updated = build_ui_state(
                     &st.station_config.borrow(),
                     &live.history,
-                    st.now,
+                    Utc::now(),
                     st.connected,
                     &live.outdoor,
                     &live.indoor,
@@ -931,7 +929,7 @@ fn handle_request(
                 let st = state.borrow();
                 let sc = st.station_config.borrow();
                 (
-                    st.now,
+                    Utc::now(),
                     st.connected,
                     st.freshness,
                     st.holidays.clone(),
@@ -1032,7 +1030,7 @@ fn handle_request(
             let (now_val, sc_val, data_dir_val) = {
                 let st = state.borrow();
                 let sc = st.station_config.borrow();
-                (st.now, sc.clone(), st.config.data_dir.clone())
+                (Utc::now(), sc.clone(), st.config.data_dir.clone())
             };
             let voice_profile = req.voice_profile.unwrap_or(sc_val.voice_profile);
             let paths = resolve_tokens_to_paths(
@@ -1100,6 +1098,7 @@ struct VoiceRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VoiceEventKind {
+    WakeWord,
     Command,
     NotUnderstood,
     NotHeard,
@@ -3844,6 +3843,15 @@ fn met_symbol_to_weather_code(symbol: &str) -> u8 {
 
 /// Вычисляет время восхода и заката по широте, долготе и дате.
 /// Использует уравнение времени и часовой угол Солнца (упрощённая модель).
+fn hours_to_hms(hours: f64) -> (u32, u32, u32) {
+    let total_seconds = (hours.rem_euclid(24.0) * 3600.0).round() as i64 % 86_400;
+    (
+        (total_seconds / 3600) as u32,
+        ((total_seconds % 3600) / 60) as u32,
+        (total_seconds % 60) as u32,
+    )
+}
+
 fn sunrise_sunset(
     date: chrono::NaiveDate,
     latitude: f64,
@@ -3867,15 +3875,11 @@ fn sunrise_sunset(
     let sunrise_h = (solar_noon - hour_angle).rem_euclid(24.0);
     let sunset_h = (solar_noon + hour_angle).rem_euclid(24.0);
     let sunrise = date
-        .and_hms_opt(
-            sunrise_h as u32,
-            (sunrise_h.fract() * 60.0).round() as u32,
-            0,
-        )
+        .and_hms_opt(hours_to_hms(sunrise_h).0, hours_to_hms(sunrise_h).1, 0)
         .unwrap_or(date.and_hms_opt(6, 0, 0).unwrap())
         .and_utc();
     let sunset = date
-        .and_hms_opt(sunset_h as u32, (sunset_h.fract() * 60.0).round() as u32, 0)
+        .and_hms_opt(hours_to_hms(sunset_h).0, hours_to_hms(sunset_h).1, 0)
         .unwrap_or(date.and_hms_opt(18, 0, 0).unwrap())
         .and_utc();
     (sunrise, sunset)
@@ -4025,7 +4029,12 @@ fn open_serial_port(port: &Path, baud: u32) -> Result<File, Box<dyn Error>> {
 
 /// Фоновый поток чтения /dev/ttyACM0. При обрыве порта не падает,
 /// а раз в 3 секунды пробует открыть его снова.
-fn spawn_serial_reader(port: PathBuf, baud: u32, live: Arc<Mutex<LiveSensors>>) {
+fn spawn_serial_reader(
+    port: PathBuf,
+    baud: u32,
+    live: Arc<Mutex<LiveSensors>>,
+    pending_voice: Arc<Mutex<VecDeque<VoiceEvent>>>,
+) {
     std::thread::spawn(move || {
         println!("serial: reading live sensors from {}", port.display());
         loop {
@@ -4035,7 +4044,16 @@ fn spawn_serial_reader(port: PathBuf, baud: u32, live: Arc<Mutex<LiveSensors>>) 
                     let reader = BufReader::new(file);
                     for line in reader.lines() {
                         match line {
-                            Ok(line) => handle_sensor_text(&line, &live, "serial"),
+                            Ok(line) => {
+                                if let Some(index) = line.find("VOICE_EVENT:") {
+                                    enqueue_voice_payload(
+                                        line[index + "VOICE_EVENT:".len()..].trim(),
+                                        &pending_voice,
+                                    );
+                                } else {
+                                    handle_sensor_text(&line, &live, "serial");
+                                }
+                            }
                             Err(error) => {
                                 eprintln!(
                                     "serial: read error on {}: {error}; reconnecting",
@@ -4075,9 +4093,9 @@ fn drain_voice_events(state: &Rc<RefCell<ServerState>>) -> Option<String> {
     };
 
     let mut navigate_to = None;
+    let now_val = Utc::now();
     for event in events {
         let (
-            now_val,
             connected_val,
             freshness_val,
             holidays_val,
@@ -4093,7 +4111,6 @@ fn drain_voice_events(state: &Rc<RefCell<ServerState>>) -> Option<String> {
             let sc = st.station_config.borrow();
             let live = lock_live(&st.live);
             (
-                st.now,
                 st.connected,
                 st.freshness,
                 st.holidays.clone(),
@@ -4103,7 +4120,7 @@ fn drain_voice_events(state: &Rc<RefCell<ServerState>>) -> Option<String> {
                 sc.clone(),
                 live.outdoor,
                 live.indoor,
-                live.history.trend(st.now, Duration::hours(3), 1.0),
+                live.history.trend(now_val, Duration::hours(3), 1.0),
             )
         };
 
@@ -4134,6 +4151,7 @@ fn drain_voice_events(state: &Rc<RefCell<ServerState>>) -> Option<String> {
 
         let mut volume_delta = 0i16;
         let (tokens, event_navigate) = match event.kind {
+            VoiceEventKind::WakeWord => (vec!["ack_ready".to_owned()], None),
             VoiceEventKind::NotUnderstood => (vec!["err_not_understood".to_owned()], None),
             VoiceEventKind::NotHeard => {
                 let token = match sc_val.voice_profile.gender() {
@@ -4220,79 +4238,27 @@ fn drain_voice_events(state: &Rc<RefCell<ServerState>>) -> Option<String> {
 
 fn spawn_udp_listener(
     live: Arc<Mutex<LiveSensors>>,
-    data_dir: PathBuf,
-    voice_config: StationConfig,
     pending_voice: Arc<Mutex<VecDeque<VoiceEvent>>>,
 ) {
     std::thread::spawn(move || {
         let socket = match UdpSocket::bind(("0.0.0.0", 4210)) {
             Ok(socket) => socket,
             Err(error) => {
-                eprintln!("wifi: cannot bind UDP 0.0.0.0:4210: {error}");
+                eprintln!("wifi: cannot bind UDP :4210 ({error})");
                 return;
             }
         };
-        println!("wifi: listening for sensor broadcasts on 0.0.0.0:4210");
+        println!("wifi: listening for sensor and voice payloads on UDP :4210");
         let mut buffer = [0u8; 2048];
         loop {
             match socket.recv_from(&mut buffer) {
                 Ok((len, address)) => {
                     let text = String::from_utf8_lossy(&buffer[..len]);
                     if let Some(index) = text.find("VOICE_EVENT:") {
-                        let payload = text[index + "VOICE_EVENT:".len()..].trim();
-                        match parse_voice_event(payload) {
-                            Some(VoiceEventKind::Command) => {
-                                let value: serde_json::Value =
-                                    serde_json::from_str(payload).unwrap_or_default();
-                                let query = value
-                                    .get("query")
-                                    .and_then(|query| query.as_str())
-                                    .unwrap_or_default()
-                                    .to_owned();
-                                let confidence = value
-                                    .get("confidence")
-                                    .and_then(|confidence| confidence.as_f64())
-                                    .unwrap_or(0.0)
-                                    as f32;
-                                println!(
-                                    "voice: command event from {address}: '{query}' ({confidence:.2})"
-                                );
-                                pending_voice
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .push_back(VoiceEvent {
-                                        kind: VoiceEventKind::Command,
-                                        query,
-                                        confidence,
-                                    });
-                            }
-                            Some(
-                                kind @ (VoiceEventKind::NotUnderstood | VoiceEventKind::NotHeard),
-                            ) => {
-                                println!("voice: {kind:?} event from {address}");
-                                pending_voice
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .push_back(VoiceEvent {
-                                        kind,
-                                        query: String::new(),
-                                        confidence: 0.0,
-                                    });
-                            }
-                            None if is_wake_word_event(payload) => {
-                                println!(
-                                    "voice: wake word event from {address}, playing ack_ready"
-                                );
-                                let playback_dir = data_dir.clone();
-                                let playback_config = voice_config.clone();
-                                std::thread::spawn(move || {
-                                    play_wake_ack_ready(&playback_dir, &playback_config);
-                                });
-                            }
-                            None => {
-                                eprintln!("wifi: unknown voice event from {address}: {payload}");
-                            }
-                        }
+                        enqueue_voice_payload(
+                            text[index + "VOICE_EVENT:".len()..].trim(),
+                            &pending_voice,
+                        );
                         continue;
                     }
                     handle_sensor_text(&text, &live, "wifi");
@@ -4309,47 +4275,46 @@ fn spawn_udp_listener(
     });
 }
 
+fn enqueue_voice_payload(payload: &str, pending: &Arc<Mutex<VecDeque<VoiceEvent>>>) {
+    let Some(kind) = parse_voice_event(payload) else {
+        eprintln!("voice: unknown event: {payload}");
+        return;
+    };
+    let (query, confidence) = if kind == VoiceEventKind::Command {
+        let value: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+        (
+            value
+                .get("query")
+                .and_then(|query| query.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            value
+                .get("confidence")
+                .and_then(|confidence| confidence.as_f64())
+                .unwrap_or(0.0) as f32,
+        )
+    } else {
+        (String::new(), 0.0)
+    };
+    println!("voice: {kind:?} event");
+    pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push_back(VoiceEvent {
+            kind,
+            query,
+            confidence,
+        });
+}
+
 fn parse_voice_event(payload: &str) -> Option<VoiceEventKind> {
     let value: serde_json::Value = serde_json::from_str(payload).ok()?;
     match value.get("event").and_then(|event| event.as_str())? {
+        "wake_word" => Some(VoiceEventKind::WakeWord),
         "command" => Some(VoiceEventKind::Command),
         "not_understood" => Some(VoiceEventKind::NotUnderstood),
         "not_heard" => Some(VoiceEventKind::NotHeard),
         _ => None,
-    }
-}
-
-fn is_wake_word_event(payload: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(payload)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("event")
-                .and_then(|event| event.as_str())
-                .map(|event| event == "wake_word")
-        })
-        .unwrap_or(false)
-}
-
-fn play_wake_ack_ready(data_dir: &Path, voice_config: &StationConfig) {
-    let paths = resolve_tokens_to_paths(
-        data_dir,
-        voice_config.voice_profile.dir_name(),
-        &["ack_ready".to_owned()],
-    );
-    if paths.is_empty() {
-        eprintln!(
-            "voice: no ack_ready WAV for {}",
-            voice_config.voice_profile.dir_name()
-        );
-        return;
-    }
-    let local_hour = Utc::now()
-        .with_timezone(&chrono::FixedOffset::east_opt(voice_config.utc_offset_seconds).unwrap())
-        .hour();
-    let gain = voice_config.effective_audio_gain(Some(local_hour));
-    if let Err(error) = play_audio(&paths, gain) {
-        eprintln!("voice: ack_ready playback failed: {error}");
     }
 }
 
@@ -4572,13 +4537,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_event_parser_detects_wake_word() {
-        assert!(is_wake_word_event(r#"{"event":"wake_word"}"#));
-        assert!(!is_wake_word_event(r#"{"event":"command_ready"}"#));
-        assert!(!is_wake_word_event("not json"));
-    }
-
-    #[test]
     fn voice_event_parser_detects_commands() {
         assert_eq!(
             parse_voice_event(r#"{"event":"command","query":"громче","confidence":0.9}"#),
@@ -4592,7 +4550,10 @@ mod tests {
             parse_voice_event(r#"{"event":"not_heard"}"#),
             Some(VoiceEventKind::NotHeard)
         );
-        assert_eq!(parse_voice_event(r#"{"event":"wake_word"}"#), None);
+        assert_eq!(
+            parse_voice_event(r#"{"event":"wake_word"}"#),
+            Some(VoiceEventKind::WakeWord)
+        );
     }
 
     fn met_payload(days: usize) -> Vec<u8> {
