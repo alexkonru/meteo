@@ -44,8 +44,8 @@ impl PressureHistory {
         if !sample.pressure_hpa.is_finite() {
             return;
         }
-        self.samples.push(sample);
-        self.samples.sort_by_key(|entry| entry.at);
+        let position = self.samples.partition_point(|entry| entry.at <= sample.at);
+        self.samples.insert(position, sample);
         self.samples
             .retain(|entry| entry.at + retention >= sample.at);
         if self.samples.len() > MAX_SAMPLES {
