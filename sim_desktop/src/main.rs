@@ -4375,20 +4375,16 @@ fn handle_sensor_text(text: &str, live: &Arc<Mutex<LiveSensors>>, source: &str) 
     let mut updated_any = false;
 
     if let Some(outdoor) = payload.outdoor {
-        if outdoor.temperature_c == 0.0 {
-            eprintln!("{source}: outdoor sensor absent (0.0); updating indoor only");
-        } else {
-            let reading = OutdoorReading {
-                temperature_c: outdoor.temperature_c,
-                sampled_at: now,
-            };
-            match reading.validate() {
-                Ok(()) => {
-                    live.outdoor = Some(reading);
-                    updated_any = true;
-                }
-                Err(error) => eprintln!("{source}: invalid outdoor reading: {error:?}"),
+        let reading = OutdoorReading {
+            temperature_c: outdoor.temperature_c,
+            sampled_at: now,
+        };
+        match reading.validate() {
+            Ok(()) => {
+                live.outdoor = Some(reading);
+                updated_any = true;
             }
+            Err(error) => eprintln!("{source}: invalid outdoor reading: {error:?}"),
         }
     }
 
