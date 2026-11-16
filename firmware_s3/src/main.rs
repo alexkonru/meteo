@@ -114,7 +114,8 @@ async fn mic_task(
     let mut pipeline = kws::VoicePipeline::new(MIC_GAIN_DB);
     pipeline.set_wake_stride(3);
     let mut pop_buffer = alloc::vec![0u8; MIC_RX_BYTES];
-    let mut pending: Vec<u8> = Vec::with_capacity(16);
+    let mut pending = alloc::vec![0u8; MIC_RX_BYTES + 8];
+    let mut pending_len = 0usize;
     let mut mono = [0i16; 320];
     let mut capture = [0i16; 320];
     let mut filled = 0usize;
@@ -144,7 +145,8 @@ async fn mic_task(
                     break;
                 }
             };
-            let count = match transfer.pop(&mut pop_buffer[..available]) {
+            let want = available.min(MIC_RX_BYTES);
+            let count = match transfer.pop(&mut pop_buffer[..want]) {
                 Ok(count) => count,
                 Err(error) => {
                     uart_println(format_args!("mic: dma pop error: {:?}", error));
@@ -153,8 +155,19 @@ async fn mic_task(
             };
             MIC_POPS.fetch_add(1, Ordering::Relaxed);
 
-            pending.extend_from_slice(&pop_buffer[..count]);
-            let complete = pending.len() & !7;
+            if pending_len + count > pending.len() {
+                uart_println(format_args!(
+                    "mic: pending overflow ({} + {} > {})",
+                    pending_len,
+                    count,
+                    pending.len()
+                ));
+                pending_len = 0;
+                continue;
+            }
+            pending[pending_len..pending_len + count].copy_from_slice(&pop_buffer[..count]);
+            pending_len += count;
+            let complete = pending_len & !7;
             for frame in pending[..complete].chunks_exact(8) {
                 let left = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> 12;
                 let right = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) >> 12;
@@ -252,9 +265,9 @@ async fn mic_task(
             }
 
             if complete > 0 {
-                let remaining = pending.len() - complete;
-                pending.copy_within(complete.., 0);
-                pending.truncate(remaining);
+                let remaining = pending_len - complete;
+                pending.copy_within(complete..pending_len, 0);
+                pending_len = remaining;
             }
 
             Timer::after(EmbassyDuration::from_micros(100)).await;
