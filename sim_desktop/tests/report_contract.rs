@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn audio_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../audio/sdcard_voices")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdcard_voices")
 }
 
 fn token_has_audio(token: &str) -> bool {

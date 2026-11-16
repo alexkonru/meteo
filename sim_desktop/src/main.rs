@@ -2970,7 +2970,7 @@ fn print_help() {
         "sim_desktop — desktop simulator for the weather station\n\
          \n\
          Options:\n\
-           --data-dir PATH      audio root (default: audio/sdcard_voices)\n\
+           --data-dir PATH      audio root (default: sdcard_voices)\n\
            --voice NAME         voice directory (default: voice_1_eugene)\n\
            --cache PATH         forecast cache (default: cache/forecast.json)\n\
            --sensors PATH       sensor fixture JSON (optional)\n\
@@ -3022,7 +3022,7 @@ struct Config {
 impl Config {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, Box<dyn Error>> {
         let mut config = Self {
-            data_dir: PathBuf::from("audio/sdcard_voices"),
+            data_dir: PathBuf::from("sdcard_voices"),
             voice: "voice_1_eugene".to_owned(),
             cache_path: PathBuf::from("cache/forecast.json"),
             sensors_path: None,

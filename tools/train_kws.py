@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+"""Train compact int8 CNNs for the «Синоптик» wake word and station commands.
+
+The script mirrors the Rust `Mel + PCEN -> i8` frontend exactly, augments
+espeak-ng / Silero TTS audio, trains two small 1D CNNs and exports quantised
+weights into `core_logic/src/kws_weights.rs`.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import random
+import subprocess
+import wave
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from scipy.signal import butter, resample_poly, sosfiltfilt
+
+SAMPLE_RATE = 16_000
+FRAME_LEN = 480
+FRAME_STEP = 320
+FFT_SIZE = 512
+NUM_MELS = 40
+MEL_LOW_HZ = 125.0
+MEL_HIGH_HZ = 7_500.0
+PREEMPHASIS = 0.97
+PCEN_SMOOTHING = 0.35
+PCEN_ALPHA = 1.0
+PCEN_SCALE = 40.0
+PCEN_EPSILON = 1.0e-12
+
+WAKE_LEN = 49
+COMMAND_LEN = 110
+COMMAND_LABELS = [
+    "погода на улице",
+    "погода дома",
+    "какое давление",
+    "прогноз на вечер",
+    "прогноз на завтра",
+    "прогноз на неделю",
+    "какой праздник сегодня",
+    "следующий экран",
+    "главный экран",
+    "покажи графики",
+    "громче",
+    "тише",
+]
+UNKNOWN_INDEX = len(COMMAND_LABELS)
+
+ROOT = Path(__file__).resolve().parent.parent
+AUDIO_DIR = ROOT / "sdcard_voices"
+LIVE_WAKE_DIR = ROOT / "audio" / "live_wake"
+LIVE_NOISE_DIR = ROOT / "audio" / "live_noise"
+WORK_DIR = Path("/tmp/kws_train")
+ESPEAK = "espeak-ng"
+
+
+def hz_to_mel(hz: float) -> float:
+    return 2595.0 * math.log10(1.0 + hz / 700.0)
+
+
+def mel_to_hz(mel: float) -> float:
+    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+
+MEL_BINS = np.array(
+    [
+        mel_to_hz(
+            hz_to_mel(MEL_LOW_HZ)
+            + (hz_to_mel(MEL_HIGH_HZ) - hz_to_mel(MEL_LOW_HZ)) * index / (NUM_MELS + 1)
+        )
+        * FFT_SIZE
+        / SAMPLE_RATE
+        for index in range(NUM_MELS + 2)
+    ],
+    dtype=np.float64,
+)
+HANN = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(FRAME_LEN) / (FRAME_LEN - 1))
+
+
+def read_wav(path: Path) -> np.ndarray:
+    with wave.open(str(path), "rb") as handle:
+        channels = handle.getnchannels()
+        rate = handle.getframerate()
+        width = handle.getsampwidth()
+        raw = handle.readframes(handle.getnframes())
+    if width != 2:
+        raise ValueError(f"{path}: expected 16-bit PCM, got {width * 8} bit")
+    data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if channels > 1:
+        data = data.reshape(-1, channels).mean(axis=1)
+    if rate != SAMPLE_RATE:
+        gcd = math.gcd(SAMPLE_RATE, rate)
+        data = resample_poly(data, SAMPLE_RATE // gcd, rate // gcd).astype(np.float32)
+    return data
+
+
+def write_wav(path: Path, samples: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = np.clip(samples * 32768.0, -32768, 32767).astype("<i2")
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(SAMPLE_RATE)
+        handle.writeframes(pcm.tobytes())
+
+
+def espeak(text: str, path: Path, speed: int, pitch: int, amplitude: int, voice: str) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp.wav")
+    result = subprocess.run(
+        [ESPEAK, "-v", voice, "-s", str(speed), "-p", str(pitch), "-a", str(amplitude), "-w", str(tmp), text],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0 or not tmp.exists():
+        return False
+    write_wav(path, read_wav(tmp))
+    tmp.unlink(missing_ok=True)
+    return True
+
+
+def trim(samples: np.ndarray, threshold: float = 0.004) -> np.ndarray:
+    if samples.size == 0:
+        return samples
+    envelope = np.convolve(np.abs(samples), np.ones(160) / 160, mode="same")
+    active = np.where(envelope > threshold)[0]
+    if active.size == 0:
+        return samples
+    start = max(0, int(active[0]) - 800)
+    end = min(samples.size, int(active[-1]) + 1600)
+    return samples[start:end]
+
+
+def pitch_shift(samples: np.ndarray, factor: float) -> np.ndarray:
+    """Cheap pitch/formant shift preserving the original duration."""
+    if abs(factor - 1.0) < 0.01 or samples.size < 128:
+        return samples
+    shorter = resample_poly(samples, 1000, int(round(1000 * factor))).astype(np.float32)
+    return resample_poly(shorter, samples.size, shorter.size).astype(np.float32)[: samples.size]
+
+
+def add_noise(samples: np.ndarray, rng: random.Random, snr_db: float, pink: bool) -> np.ndarray:
+    power = float(np.mean(samples * samples)) + 1e-9
+    noise = np.array([rng.uniform(-1.0, 1.0) for _ in range(samples.size)], dtype=np.float32)
+    if pink:
+        spectrum = np.fft.rfft(noise)
+        freqs = np.fft.rfftfreq(noise.size, 1.0 / SAMPLE_RATE)
+        spectrum /= np.sqrt(np.maximum(freqs, 20.0))
+        noise = np.fft.irfft(spectrum, n=noise.size).astype(np.float32)
+    noise_power = float(np.mean(noise * noise)) + 1e-9
+    gain = math.sqrt(power / noise_power / (10.0 ** (snr_db / 10.0)))
+    return samples + noise * gain
+
+
+def add_echo(samples: np.ndarray, delay_ms: int, gain: float) -> np.ndarray:
+    delay = int(SAMPLE_RATE * delay_ms / 1000)
+    if delay <= 0 or delay >= samples.size:
+        return samples
+    out = samples.copy()
+    out[delay:] += samples[:-delay] * gain
+    return out
+
+
+_HP_SOS = butter(4, 120.0 / (SAMPLE_RATE / 2.0), btype="highpass", output="sos")
+_LP_SOS = butter(6, 6_800.0 / (SAMPLE_RATE / 2.0), btype="lowpass", output="sos")
+_NOISE_BANK: list[np.ndarray] | None = None
+
+
+def noise_bank() -> list[np.ndarray]:
+    global _NOISE_BANK
+    if _NOISE_BANK is None:
+        _NOISE_BANK = []
+        for path in sorted(LIVE_NOISE_DIR.glob("*.wav")):
+            try:
+                samples = read_wav(path)
+            except Exception:
+                continue
+            if samples.size >= SAMPLE_RATE // 2:
+                _NOISE_BANK.append(samples)
+    return _NOISE_BANK
+
+
+def mic_profile(samples: np.ndarray, rng: random.Random) -> np.ndarray:
+    """Apply the INMP441/room transfer profile to TTS or clean speech."""
+    if samples.size < 256:
+        return samples
+    filtered = sosfiltfilt(_HP_SOS, samples).astype(np.float32)
+    filtered = sosfiltfilt(_LP_SOS, filtered).astype(np.float32)
+    filtered = add_echo(filtered, rng.randint(12, 35), rng.uniform(0.04, 0.16))
+    filtered = add_echo(filtered, rng.randint(45, 110), rng.uniform(0.02, 0.12))
+    bank = noise_bank()
+    if bank:
+        noise = bank[rng.randrange(len(bank))]
+        offset = rng.randrange(max(1, noise.size))
+        repeats = filtered.size // max(1, noise.size) + 2
+        noise = np.tile(noise, repeats)[offset : offset + filtered.size]
+        if noise.size < filtered.size:
+            noise = np.pad(noise, (0, filtered.size - noise.size))
+        signal_power = float(np.mean(filtered * filtered)) + 1e-9
+        noise_power = float(np.mean(noise * noise)) + 1e-9
+        snr_db = rng.uniform(8.0, 20.0)
+        gain = math.sqrt(signal_power / noise_power / (10.0 ** (snr_db / 10.0)))
+        filtered = (filtered + noise * gain).astype(np.float32)
+    peak = float(np.max(np.abs(filtered))) or 1.0
+    if peak > 0.98:
+        filtered = filtered * (0.98 / peak)
+    return filtered.astype(np.float32)
+
+
+def augment(samples: np.ndarray, rng: random.Random, strength: int = 3) -> list[np.ndarray]:
+    variants = [samples]
+    for _ in range(strength):
+        variant = samples.copy()
+        if rng.random() < 0.5:
+            variant = pitch_shift(variant, rng.uniform(0.86, 1.16))
+        if rng.random() < 0.45:
+            factor = rng.uniform(0.85, 1.18)
+            variant = resample_poly(variant, 1000, int(round(1000 * factor))).astype(np.float32)
+        if rng.random() < 0.6:
+            variant = variant * rng.uniform(0.35, 1.5)
+        if rng.random() < 0.7:
+            variant = add_noise(variant, rng, rng.uniform(6.0, 26.0), rng.random() < 0.4)
+        if rng.random() < 0.35:
+            variant = add_echo(variant, rng.randint(30, 120), rng.uniform(0.08, 0.3))
+        peak = float(np.max(np.abs(variant))) or 1.0
+        if peak > 0.98:
+            variant = variant * (0.98 / peak)
+        variants.append(variant.astype(np.float32))
+    return variants
+
+
+def features(samples: np.ndarray) -> np.ndarray:
+    """Return `[frames, 40]` int8 PCEN features, matching core_logic/src/kws.rs."""
+    x = samples.astype(np.float64)
+    pre = np.empty_like(x)
+    if x.size > 0:
+        pre[0] = x[0]
+        pre[1:] = x[1:] - PREEMPHASIS * x[:-1]
+
+    usable = pre.size
+    frame_count = 0 if usable < FRAME_LEN else 1 + (usable - FRAME_LEN) // FRAME_STEP
+    out = np.zeros((frame_count, NUM_MELS), dtype=np.int8)
+    state = np.zeros(NUM_MELS, dtype=np.float64)
+    initialized = False
+    for frame_index in range(frame_count):
+        offset = frame_index * FRAME_STEP
+        buffer = pre[offset : offset + FRAME_LEN]
+        spectrum = np.fft.rfft(buffer * HANN, n=FFT_SIZE)
+        power = spectrum.real**2 + spectrum.imag**2
+
+        for band in range(NUM_MELS):
+            left, center, right = MEL_BINS[band], MEL_BINS[band + 1], MEL_BINS[band + 2]
+            start = max(1, int(left))
+            end = min(FFT_SIZE // 2, int(right) + 1)
+            if end <= start:
+                band_energy = 0.0
+            else:
+                positions = np.arange(start, end + 1, dtype=np.float64)
+                weights = np.where(
+                    positions <= center,
+                    (positions - left) / (center - left),
+                    (right - positions) / (right - center),
+                )
+                weights = np.maximum(weights, 0.0)
+                band_energy = float(np.sum(power[start : end + 1] * weights))
+
+            if not initialized:
+                state[band] = band_energy
+                compressed = math.log(2.0)
+            else:
+                background = (1.0 - PCEN_SMOOTHING) * state[band] + PCEN_SMOOTHING * band_energy
+                state[band] = background
+                ratio = band_energy / background if background > PCEN_EPSILON else 0.0
+                compressed = math.log(1.0 + PCEN_ALPHA * ratio)
+            scaled = compressed * PCEN_SCALE
+            out[frame_index, band] = int(np.clip(np.trunc(scaled), -128, 127))
+        initialized = True
+    return out
+
+
+def silence(rng: random.Random, seconds: float, noise_level: float = 0.0) -> np.ndarray:
+    length = int(SAMPLE_RATE * seconds)
+    samples = np.zeros(length, dtype=np.float32)
+    if noise_level > 0:
+        samples += np.array([rng.gauss(0.0, noise_level) for _ in range(length)], dtype=np.float32)
+    return samples
+
+
+def pad_to(frames: np.ndarray, length: int, left: int = 0) -> np.ndarray:
+    out = np.zeros((length, NUM_MELS), dtype=np.int8)
+    if frames.shape[0] == 0:
+        return out
+    left = max(0, min(left, length - 1))
+    take = min(frames.shape[0], length - left)
+    out[left : left + take] = frames[:take]
+    return out
+
+
+def active_frames(frames: np.ndarray, threshold: float = -20.0) -> tuple[int, int]:
+    if frames.shape[0] == 0:
+        return 0, 0
+    energy = np.mean((frames.astype(np.float32) + 128.0) ** 2, axis=1)
+    active = np.where(energy > (128.0 + threshold) ** 2 * 0.1)[0]
+    if active.size == 0:
+        return 0, frames.shape[0]
+    return int(active[0]), int(active[-1]) + 1
+
+
+HARD_NEGATIVES = [
+    "синоптики",
+    "тише",
+    "громче",
+    "метеостанция",
+    "прогноз погоды",
+    "свет",
+    "выключи",
+    "включи",
+    "температура",
+    "влажность",
+    "давление",
+    "ветер",
+    "дождь",
+    "снег",
+    "облачно",
+    "ясно",
+    "завтра",
+    "сегодня",
+    "привет",
+    "спасибо",
+    "пожалуйста",
+    "станция",
+    "система",
+    "сигнал",
+    "сеть",
+    "внимание",
+    "готов",
+    "стоп",
+    "отмена",
+    "да",
+    "нет",
+]
+
+
+def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
+    x_list, y_list = [], []
+    words = ["синоптик", "Синоптик!", "синоптик,", "эй синоптик"]
+    voices = ["ru", "ru-cl", "ru-lv"]
+    for voice in voices:
+        for speed in [95, 115, 140, 165, 190]:
+            for pitch in [25, 40, 55, 70]:
+                for word in words:
+                    tmp = WORK_DIR / "wake" / f"wake_{len(x_list)}.wav"
+                    if not espeak(word, tmp, speed, pitch, 170, voice):
+                        continue
+                    base = mic_profile(trim(read_wav(tmp)), rng)
+                    if base.size < FRAME_LEN + FRAME_STEP:
+                        continue
+                    for variant in augment(base, rng, strength=3):
+                        frames = features(variant)
+                        if frames.shape[0] < 12:
+                            continue
+                        start, _ = active_frames(frames, threshold=-45.0)
+                        for lead in [2, 8, 14, 20, 26, 32]:
+                            window_start = max(0, start - lead)
+                            window = pad_to(frames[window_start:], WAKE_LEN)
+                            x_list.append(window)
+                            y_list.append(1)
+
+    # Real INMP441 recordings from the board: speaker-independent positive anchor.
+    for path in sorted(LIVE_WAKE_DIR.glob("*.wav")):
+        try:
+            samples = read_wav(path)
+        except Exception:
+            continue
+        if samples.size < int(0.55 * SAMPLE_RATE):
+            continue
+        base = mic_profile(trim(samples), rng)
+        for variant in augment(base, rng, strength=4):
+            frames = features(variant)
+            if frames.shape[0] < 12:
+                continue
+            start, _ = active_frames(frames, threshold=-45.0)
+            for lead in [2, 6, 10, 14, 20, 26, 32]:
+                window_start = max(0, start - lead)
+                window = pad_to(frames[window_start:], WAKE_LEN)
+                for _ in range(3):
+                    x_list.append(window)
+                    y_list.append(1)
+
+    # Phonetically close phrases that must not wake the station.
+    for word in ["синоптики", "синоптика", "синоптику", "прогноз", "погода", "температура"]:
+        for voice in ["ru", "ru-cl", "ru-lv"]:
+            for speed in [105, 140, 175]:
+                for pitch in [35, 65]:
+                    tmp = WORK_DIR / "wake_neg" / f"neg_{len(x_list)}.wav"
+                    if not espeak(word, tmp, speed, pitch, 165, voice):
+                        continue
+                    base = mic_profile(trim(read_wav(tmp)), rng)
+                    if base.size < FRAME_LEN:
+                        continue
+                    for variant in augment(base, rng, strength=2):
+                        padded = np.concatenate(
+                            [
+                                silence(rng, rng.uniform(0.25, 0.6)),
+                                variant,
+                                silence(rng, rng.uniform(0.5, 1.0)),
+                            ]
+                        )
+                        frames = features(padded)
+                        if frames.shape[0] <= WAKE_LEN:
+                            continue
+                        for _ in range(2):
+                            start = rng.randint(0, frames.shape[0] - WAKE_LEN)
+                            x_list.append(frames[start : start + WAKE_LEN])
+                            y_list.append(0)
+
+    # Negatives: random windows from real speech and from noise/silence.
+    speech_files = sorted(AUDIO_DIR.glob("voice_*/*.wav"))
+    rng.shuffle(speech_files)
+    for path in speech_files[:800]:
+        try:
+            samples = read_wav(path)
+        except Exception:
+            continue
+        if samples.size < SAMPLE_RATE // 2:
+            continue
+        trimmed = mic_profile(trim(samples), rng)
+        padded = np.concatenate(
+            [
+                silence(rng, rng.uniform(0.25, 0.7), rng.uniform(0.0, 0.003)),
+                trimmed,
+                silence(rng, rng.uniform(0.5, 1.2), rng.uniform(0.0, 0.003)),
+            ]
+        )
+        frames = features(padded)
+        if frames.shape[0] <= WAKE_LEN:
+            continue
+        for _ in range(2):
+            start = rng.randint(0, frames.shape[0] - WAKE_LEN)
+            x_list.append(frames[start : start + WAKE_LEN])
+            y_list.append(0)
+
+    for path in sorted((WORK_DIR / "commands").glob("*.wav")):
+        try:
+            samples = trim(read_wav(path))
+        except Exception:
+            continue
+        if samples.size < FRAME_LEN:
+            continue
+        padded = np.concatenate(
+            [
+                silence(rng, rng.uniform(0.25, 0.7), rng.uniform(0.0, 0.003)),
+                samples,
+                silence(rng, rng.uniform(0.5, 1.2), rng.uniform(0.0, 0.003)),
+            ]
+        )
+        frames = features(padded)
+        if frames.shape[0] <= WAKE_LEN:
+            continue
+        for _ in range(2):
+            start = rng.randint(0, frames.shape[0] - WAKE_LEN)
+            x_list.append(frames[start : start + WAKE_LEN])
+            y_list.append(0)
+
+    for phrase_index, text in enumerate(HARD_NEGATIVES):
+        for voice in ["ru", "ru-cl", "ru-lv"]:
+            for speed in [105, 150, 195]:
+                for pitch in [35, 60]:
+                    tmp = WORK_DIR / "wake_negatives" / f"neg_{phrase_index}_{len(x_list)}.wav"
+                    if not espeak(text, tmp, speed, pitch, 175, voice):
+                        continue
+                    base = mic_profile(trim(read_wav(tmp)), rng)
+                    if base.size < FRAME_LEN:
+                        continue
+                    for variant in augment(base, rng, strength=2):
+                        frames = features(variant)
+                        if frames.shape[0] == 0:
+                            continue
+                        for _ in range(3):
+                            if frames.shape[0] <= WAKE_LEN:
+                                x_list.append(pad_to(frames, WAKE_LEN))
+                            else:
+                                start = rng.randint(0, frames.shape[0] - WAKE_LEN)
+                                x_list.append(frames[start : start + WAKE_LEN])
+                            y_list.append(0)
+
+    for path in sorted(LIVE_NOISE_DIR.glob("*.wav")):
+        try:
+            samples = read_wav(path)
+        except Exception:
+            continue
+        frames = features(samples)
+        if frames.shape[0] <= WAKE_LEN:
+            if frames.shape[0] > 0:
+                x_list.append(pad_to(frames, WAKE_LEN))
+                y_list.append(0)
+            continue
+        for _ in range(32):
+            start = rng.randint(0, frames.shape[0] - WAKE_LEN)
+            x_list.append(frames[start : start + WAKE_LEN])
+            y_list.append(0)
+
+    for index in range(900):
+        seconds = rng.uniform(0.8, 2.5)
+        level = 0.0 if index % 3 == 0 else rng.uniform(0.0005, 0.025)
+        frames = features(silence(rng, seconds, level))
+        if frames.shape[0] < WAKE_LEN:
+            x_list.append(pad_to(frames, WAKE_LEN))
+        else:
+            start = rng.randint(0, frames.shape[0] - WAKE_LEN)
+            x_list.append(frames[start : start + WAKE_LEN])
+        y_list.append(0)
+
+    return np.stack(x_list).astype(np.int8), np.array(y_list, dtype=np.int64)
+
+
+def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
+    x_list, y_list = [], []
+    for label_index, text in enumerate(COMMAND_LABELS):
+        for voice in ["ru", "ru-cl", "ru-lv"]:
+            for speed in [95, 115, 135, 155, 175]:
+                for pitch in [30, 50, 70]:
+                    tmp = WORK_DIR / "commands" / f"cmd_{label_index}_{len(x_list)}.wav"
+                    if not espeak(text, tmp, speed, pitch, 175, voice):
+                        continue
+                    base = mic_profile(trim(read_wav(tmp)), rng)
+                    if base.size < FRAME_LEN:
+                        continue
+                    for variant in augment(base, rng, strength=3):
+                        frames = features(variant)
+                        if frames.shape[0] == 0:
+                            continue
+                        start, _ = active_frames(frames, threshold=-45.0)
+                        for lead in [4, 12, 20, 28, 36]:
+                            lead_frames = max(0, lead + rng.randint(-3, 3))
+                            window_start = max(0, start - lead_frames)
+                            window = pad_to(frames[window_start:], COMMAND_LEN)
+                            x_list.append(window)
+                            y_list.append(label_index)
+
+    speech_files = sorted(AUDIO_DIR.glob("voice_*/*.wav"))
+    rng.shuffle(speech_files)
+    for path in speech_files[:400]:
+        try:
+            samples = trim(read_wav(path))
+        except Exception:
+            continue
+        if samples.size < FRAME_LEN:
+            continue
+        padded = np.concatenate(
+            [
+                silence(rng, rng.uniform(0.25, 0.7), rng.uniform(0.0, 0.003)),
+                samples,
+                silence(rng, rng.uniform(0.5, 1.2), rng.uniform(0.0, 0.003)),
+            ]
+        )
+        frames = features(padded)
+        if frames.shape[0] < 20:
+            continue
+        for _ in range(3):
+            if frames.shape[0] >= COMMAND_LEN:
+                start = rng.randint(0, frames.shape[0] - COMMAND_LEN)
+                x_list.append(frames[start : start + COMMAND_LEN])
+            else:
+                x_list.append(pad_to(frames, COMMAND_LEN, rng.randint(0, COMMAND_LEN - frames.shape[0])))
+            y_list.append(UNKNOWN_INDEX)
+
+    for index in range(420):
+        seconds = rng.uniform(1.0, 3.0)
+        level = 0.0 if index % 3 == 0 else rng.uniform(0.0005, 0.03)
+        frames = features(silence(rng, seconds, level))
+        if frames.shape[0] >= COMMAND_LEN:
+            start = rng.randint(0, frames.shape[0] - COMMAND_LEN)
+            x_list.append(frames[start : start + COMMAND_LEN])
+        else:
+            x_list.append(pad_to(frames, COMMAND_LEN))
+        y_list.append(UNKNOWN_INDEX)
+
+    return np.stack(x_list).astype(np.int8), np.array(y_list, dtype=np.int64)
+
+
+class CompactNet(nn.Module):
+    def __init__(self, channels: list[int], classes: int):
+        super().__init__()
+        self.channels = channels
+        self.conv1 = nn.Conv1d(NUM_MELS, channels[1], 3, padding=1, bias=True)
+        self.conv2 = nn.Conv1d(channels[1], channels[2], 3, padding=1, stride=2, bias=True)
+        self.conv3 = nn.Conv1d(channels[2], channels[3], 3, padding=1, stride=2, bias=True)
+        self.conv4 = nn.Conv1d(channels[3], channels[4], 3, padding=1, stride=2, bias=True)
+        self.fc = nn.Linear(channels[4] * 2, classes)
+        self.dropout = nn.Dropout(0.15)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = F.relu(self.conv1(x))
+        x = F.relu(self.conv2(x))
+        x = F.relu(self.conv3(x))
+        x = self.dropout(F.relu(self.conv4(x)))
+        pooled = torch.cat([x.mean(dim=2), x.max(dim=2).values], dim=1)
+        return self.fc(pooled)
+
+
+def train_net(
+    x: np.ndarray, y: np.ndarray, channels: list[int], classes: int, epochs: int, seed: int
+) -> CompactNet:
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(len(x))
+    x, y = x[order], y[order]
+    split = max(1, int(len(x) * 0.85))
+    train_x = torch.from_numpy(x[:split].astype(np.float32) / 127.0)
+    train_y = torch.from_numpy(y[:split])
+    val_x = torch.from_numpy(x[split:].astype(np.float32) / 127.0)
+    val_y = torch.from_numpy(y[split:])
+
+    net = CompactNet(channels, classes)
+    counts = np.bincount(y[:split], minlength=classes).astype(np.float32)
+    weights = torch.tensor((counts.sum() / (counts + 1e-6)) ** 0.5, dtype=torch.float32)
+    criterion = nn.CrossEntropyLoss(weight=weights / weights.mean())
+    optimizer = torch.optim.AdamW(net.parameters(), lr=2e-3, weight_decay=1e-4)
+    best_state = None
+    best_acc = 0.0
+    for epoch in range(epochs):
+        net.train()
+        indices = torch.randperm(len(train_x))
+        total = 0.0
+        for start in range(0, len(indices), 64):
+            batch = indices[start : start + 64]
+            inputs = train_x[batch].permute(0, 2, 1).clone()
+            if rng.random() < 0.7:
+                inputs_np = inputs.numpy()
+                for sample in inputs_np:
+                    for _ in range(2):
+                        start = rng.integers(0, 38)
+                        width = rng.integers(2, 5)
+                        sample[start : start + width, :] = 0.0
+                    for _ in range(2):
+                        start = rng.integers(0, max(1, inputs_np.shape[2] - 4))
+                        width = rng.integers(2, 9)
+                        sample[:, start : start + width] = 0.0
+                inputs = torch.from_numpy(inputs_np)
+            targets = train_y[batch]
+            optimizer.zero_grad()
+            loss = criterion(net(inputs), targets)
+            loss.backward()
+            optimizer.step()
+            total += float(loss.item()) * len(batch)
+        net.eval()
+        with torch.no_grad():
+            logits = net(val_x.permute(0, 2, 1))
+            acc = float((logits.argmax(dim=1) == val_y).float().mean())
+        print(f"  epoch {epoch + 1:02d}/{epochs}: loss={total / len(train_x):.4f} val_acc={acc:.3f}")
+        if acc >= best_acc:
+            best_acc = acc
+            best_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
+    net.load_state_dict(best_state)
+    print(f"  best val_acc={best_acc:.3f}")
+    return net
+
+
+@torch.no_grad()
+def calibrate(net: CompactNet, samples: np.ndarray) -> dict[str, float]:
+    net.eval()
+    convs = [net.conv1, net.conv2, net.conv3, net.conv4]
+    inputs_max = [0.0] * len(convs)
+    outputs_max = [0.0] * len(convs)
+    hooks = []
+    for index, conv in enumerate(convs):
+        def pre_hook(_module, args, index=index):
+            inputs_max[index] = max(inputs_max[index], float(args[0].abs().max()))
+
+        def post_hook(_module, _args, output, index=index):
+            outputs_max[index] = max(outputs_max[index], float(output.abs().max()))
+
+        hooks.append(conv.register_forward_pre_hook(pre_hook))
+        hooks.append(conv.register_forward_hook(post_hook))
+    for start in range(0, min(len(samples), 400), 24):
+        net(torch.from_numpy(samples[start : start + 24].astype(np.float32) / 127.0).permute(0, 2, 1))
+    for hook in hooks:
+        hook.remove()
+    # First layer input is the raw PCEN range.
+    inputs_max[0] = 1.0
+    return {
+        "inputs": [max(value, 1e-4) / 127.0 for value in inputs_max],
+        "outputs": [max(value, 1e-4) / 127.0 for value in outputs_max],
+    }
+
+
+def rust_f32(value: float) -> str:
+    text = np.format_float_positional(np.float32(value), unique=True, trim="-")
+    return text if "." in text or "e" in text.lower() else text + ".0"
+
+
+def rust_i8(values: np.ndarray) -> str:
+    flat = values.reshape(-1).astype(np.int64)
+    return "&[" + ",".join(str(int(v)) for v in flat) + "]"
+
+
+def rust_i32(values: np.ndarray) -> str:
+    return "&[" + ",".join(str(int(v)) for v in values.reshape(-1)) + "]"
+
+
+def quantize_net(net: CompactNet, calibration: dict[str, float]) -> dict:
+    convs = [net.conv1, net.conv2, net.conv3, net.conv4]
+    layers = []
+    for index, conv in enumerate(convs):
+        weight = conv.weight.detach().numpy()
+        bias = conv.bias.detach().numpy()
+        in_scale = calibration["inputs"][index]
+        out_scale = calibration["outputs"][index]
+        w_scale = float(np.max(np.abs(weight))) / 127.0 or 1e-8
+        w_q = np.clip(np.round(weight / w_scale), -127, 127).astype(np.int8)
+        bias_q = np.round(bias / (in_scale * w_scale)).astype(np.int32)
+        layers.append(
+            {
+                "weights": w_q,
+                "bias": bias_q,
+                "in_scale": in_scale,
+                "w_scale": w_scale,
+                "out_scale": out_scale,
+            }
+        )
+    fc_w = net.fc.weight.detach().numpy().astype(np.float32)
+    fc_b = net.fc.bias.detach().numpy().astype(np.float32)
+    return {"layers": layers, "fc_w": fc_w, "fc_b": fc_b}
+
+
+def export(name: str, net: CompactNet, calibration: dict[str, float], labels: list[str]) -> str:
+    quant = quantize_net(net, calibration)
+    prefix = name.upper()
+    channels = net.channels
+    lines = [f"pub const {prefix}_CHANNELS: [usize; 5] = [{channels[0]},{channels[1]},{channels[2]},{channels[3]},{channels[4]}];"]
+    lines.append(f"pub const {prefix}_KERNELS: [usize; 4] = [3,3,3,3];")
+    lines.append(f"pub const {prefix}_STRIDES: [usize; 4] = [1,2,2,2];")
+    lines.append(f"pub const {prefix}_WEIGHTS: [&[i8]; 4] = [")
+    for layer in quant["layers"]:
+        lines.append(f"    {rust_i8(layer['weights'])},")
+    lines.append("];")
+    lines.append(f"pub const {prefix}_BIASES: [&[i32]; 4] = [")
+    for layer in quant["layers"]:
+        lines.append(f"    {rust_i32(layer['bias'])},")
+    lines.append("];")
+    lines.append(
+        f"pub const {prefix}_IN_SCALES: [f32; 4] = ["
+        + ",".join(rust_f32(layer['in_scale']) for layer in quant["layers"])
+        + "];"
+    )
+    lines.append(
+        f"pub const {prefix}_W_SCALES: [f32; 4] = ["
+        + ",".join(rust_f32(layer['w_scale']) for layer in quant["layers"])
+        + "];"
+    )
+    lines.append(
+        f"pub const {prefix}_OUT_SCALES: [f32; 4] = ["
+        + ",".join(rust_f32(layer['out_scale']) for layer in quant["layers"])
+        + "];"
+    )
+    lines.append(
+        f"pub const {prefix}_FC_WEIGHTS: [f32; {quant['fc_w'].size}] = ["
+        + ",".join(rust_f32(value) for value in quant["fc_w"].reshape(-1))
+        + "];"
+    )
+    lines.append(
+        f"pub const {prefix}_FC_BIAS: [f32; {quant['fc_b'].size}] = ["
+        + ",".join(rust_f32(value) for value in quant["fc_b"].reshape(-1))
+        + "];"
+    )
+    if prefix == "WAKE":
+        lines.append("#[allow(dead_code)]")
+    lines.append(f"pub const {prefix}_LABELS: [&str; {len(labels)}] = [")
+    for label in labels:
+        lines.append(f'    "{label}",')
+    lines.append("];")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epochs", type=int, default=18)
+    parser.add_argument("--seed", type=int, default=20261115)
+    parser.add_argument("--out", type=Path, default=ROOT / "core_logic" / "src" / "kws_weights.rs")
+    parser.add_argument("--reuse", action="store_true", help="reuse cached feature arrays")
+    args = parser.parse_args()
+
+    global WORK_DIR
+    WORK_DIR = Path("/tmp/kws_train")
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(args.seed)
+
+    wake_cache = WORK_DIR / "wake_dataset_v2.npz"
+    command_cache = WORK_DIR / "command_dataset.npz"
+    if args.reuse and wake_cache.exists() and command_cache.exists():
+        wake_data = np.load(wake_cache)
+        wake_x, wake_y = wake_data["x"], wake_data["y"]
+        command_data = np.load(command_cache)
+        command_x, command_y = command_data["x"], command_data["y"]
+    else:
+        print("building command dataset ...")
+        command_x, command_y = build_command_set(rng)
+        np.savez_compressed(command_cache, x=command_x, y=command_y)
+        print("building wake-word dataset ...")
+        wake_x, wake_y = build_wake_set(rng)
+        np.savez_compressed(wake_cache, x=wake_x, y=wake_y)
+
+    print(f"wake samples: {wake_x.shape}, positives: {int(wake_y.sum())}")
+    print(f"command samples: {command_x.shape}, classes: {len(COMMAND_LABELS) + 1}")
+
+    print("training WakeNet ...")
+    wake_net = train_net(wake_x, wake_y, [40, 16, 24, 32, 32], 2, args.epochs, args.seed)
+    print("training CommandNet ...")
+    command_net = train_net(
+        command_x,
+        command_y,
+        [40, 28, 40, 56, 64],
+        len(COMMAND_LABELS) + 1,
+        args.epochs,
+        args.seed + 1,
+    )
+
+    wake_cal = calibrate(wake_net, wake_x)
+    command_cal = calibrate(command_net, command_x)
+    torch.save(wake_net.state_dict(), WORK_DIR / "wake_net.pt")
+    torch.save(command_net.state_dict(), WORK_DIR / "command_net.pt")
+    np.savez(
+        WORK_DIR / "command_quant.npz",
+        **{f"w{index}": layer["weights"] for index, layer in enumerate(quantize_net(command_net, command_cal)["layers"])},
+        fc_w=quantize_net(command_net, command_cal)["fc_w"],
+        fc_b=quantize_net(command_net, command_cal)["fc_b"],
+    )
+    header = (
+        "// Auto-generated by tools/train_kws.py. Do not edit by hand.\n"
+        "// Quantised int8 weights for the «Синоптик» wake word and station commands.\n\n"
+    )
+    body = export("WAKE", wake_net, wake_cal, ["background", "wake_word"]) + "\n\n"
+    body += export("COMMAND", command_net, command_cal, COMMAND_LABELS + ["unknown"])
+    args.out.write_text(header + body + "\n", encoding="utf-8")
+    print(f"wrote {args.out} ({args.out.stat().st_size} bytes)")
+
+
+if __name__ == "__main__":
+    main()
