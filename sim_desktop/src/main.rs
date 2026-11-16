@@ -256,6 +256,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
 
     let play_flag = config.play;
+    let weather = Arc::new(WeatherBackground::default());
 
     let state = Rc::new(RefCell::new(ServerState {
         config,
@@ -273,6 +274,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         local_ip,
         last_network_check: None,
         pending_voice,
+        weather,
     }));
 
     // Временный Ref здесь нельзя держать в условии if-let: в edition 2021
@@ -280,6 +282,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // время работы сервера, ломая borrow_mut() в обработчиках POST.
     let serve_port = state.borrow().config.serve_port;
     if let Some(serve_port) = serve_port {
+        spawn_weather_worker(Arc::clone(&state.borrow().weather));
         run_web_server(serve_port, Rc::clone(&state))?;
     } else {
         // CLI mode (no --serve): resolve tokens for --query / --intent and
@@ -446,6 +449,24 @@ fn rebuild_history(
     live.history = history;
 }
 
+struct WeatherRequest {
+    config: Config,
+    prev_hourly: Vec<HourlyForecast>,
+    need_forecast: bool,
+}
+
+struct WeatherUpdate {
+    connected: bool,
+    attempted: bool,
+    fetched: Option<ForecastSnapshot>,
+}
+
+#[derive(Default)]
+struct WeatherBackground {
+    request: Mutex<Option<WeatherRequest>>,
+    results: Mutex<VecDeque<WeatherUpdate>>,
+}
+
 /// Единое изменяемое состояние веб-сервера. Все поля, которые могут
 /// меняться в runtime (конфигурация, состояние UI, прогноз, история),
 /// находятся внутри Rc<RefCell<...>>.
@@ -465,6 +486,7 @@ struct ServerState {
     local_ip: String,
     last_network_check: Option<DateTime<Utc>>,
     pending_voice: Arc<Mutex<VecDeque<VoiceEvent>>>,
+    weather: Arc<WeatherBackground>,
 }
 
 /// Единая функция калибровки датчиков: применяет офсеты из StationConfig и,
@@ -588,6 +610,39 @@ fn qr_matrix_svg(url: &str) -> Result<String, Box<dyn Error>> {
     Ok(svg[start..].to_owned())
 }
 
+fn spawn_weather_worker(background: Arc<WeatherBackground>) {
+    std::thread::spawn(move || {
+        loop {
+            let request = background
+                .request
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(request) = request {
+                let connected = check_internet_reachable();
+                let mut fetched = None;
+                if request.need_forecast
+                    && connected
+                    && let Ok(forecast) =
+                        fetch_forecast(&request.config, Some(&request.prev_hourly))
+                {
+                    fetched = Some(forecast);
+                }
+                background
+                    .results
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push_back(WeatherUpdate {
+                        connected: connected || fetched.is_some(),
+                        attempted: request.need_forecast,
+                        fetched,
+                    });
+            }
+            std::thread::sleep(StdDuration::from_millis(200));
+        }
+    });
+}
+
 fn handle_request(
     stream: &mut TcpStream,
     state: &Rc<RefCell<ServerState>>,
@@ -690,6 +745,37 @@ fn handle_request(
             let now = Utc::now();
             let mut st = state.borrow_mut();
 
+            // Применяем результаты фонового воркера: сеть и прогноз
+            // никогда не блокируют отрисовку /api/state.
+            loop {
+                let update = st
+                    .weather
+                    .results
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pop_front();
+                let Some(update) = update else {
+                    break;
+                };
+                st.connected = update.connected;
+                if let Some(fetched) = update.fetched {
+                    let _ = save_forecast(&st.config.cache_path, &fetched);
+                    let freshness = fetched.freshness(now, Duration::hours(FORECAST_MAX_AGE_HOURS));
+                    *st.forecast.borrow_mut() = Some(fetched.clone());
+                    st.freshness = freshness;
+                    st.last_api_ok = true;
+                    let mut live = lock_live(&st.live);
+                    if !live.serial_active
+                        && let Ok(sens) = load_sensors(&st.config, now, Some(&fetched))
+                    {
+                        live.outdoor = sens.outdoor;
+                        live.indoor = sens.indoor;
+                    }
+                } else if update.attempted {
+                    st.last_api_ok = false;
+                }
+            }
+
             // Пересчитываем свежесть для текущего now (если прогноз реальный, не демо).
             let forecast_clone = st.forecast.borrow().clone();
             st.freshness = match forecast_clone.as_ref() {
@@ -699,18 +785,15 @@ fn handle_request(
                 _ => ForecastFreshness::Missing,
             };
 
-            // Быстрая проверка сети не чаще одного раза в 30 секунд.
+            // Проверка сети не чаще одного раза в 30 секунд. Работа выполняется
+            // в фоновом потоке; здесь только постановка задачи.
             let time_to_check = st
                 .last_network_check
                 .is_none_or(|t| now - t >= Duration::seconds(30));
             if time_to_check {
                 st.last_network_check = Some(now);
-
-                // Прогноз требует обновления: нет прогноза, или demo, или кэш старше 3 часов.
-                let forecast_needs_update =
-                    !matches!(st.freshness, ForecastFreshness::Fresh { .. });
-
-                if forecast_needs_update {
+                let need_forecast = !matches!(st.freshness, ForecastFreshness::Fresh { .. });
+                if need_forecast || st.weather.request.lock().unwrap().is_none() {
                     let sc = st.station_config.borrow();
                     let forecast_config = Config {
                         latitude: sc.latitude,
@@ -719,33 +802,18 @@ fn handle_request(
                         ..st.config.clone()
                     };
                     drop(sc);
-
-                    let prev_hourly = forecast_clone.as_ref().map(|f| f.hourly.as_slice());
-                    if let Ok(fetched) = fetch_forecast(&forecast_config, prev_hourly) {
-                        let _ = save_forecast(&st.config.cache_path, &fetched);
-                        *st.forecast.borrow_mut() = Some(fetched.clone());
-                        st.freshness =
-                            fetched.freshness(now, Duration::hours(FORECAST_MAX_AGE_HOURS));
-                        st.last_api_ok = true;
-                        st.connected = true;
-                        // Обновляем сенсоры под новый прогноз только если живой
-                        // serial-поток ещё не присылал реальных показаний.
-                        let forecast_data = (*st.forecast.borrow()).clone();
-                        let mut live = lock_live(&st.live);
-                        if !live.serial_active
-                            && let Ok(sens) = load_sensors(&st.config, now, forecast_data.as_ref())
-                        {
-                            live.outdoor = sens.outdoor;
-                            live.indoor = sens.indoor;
-                        }
-                    } else {
-                        // Прогноз не получен, но интернет может быть доступен.
-                        st.last_api_ok = false;
-                        st.connected = check_internet_reachable();
-                    }
-                } else {
-                    // Прогноз свежий — проверяем доступность сети.
-                    st.connected = check_internet_reachable();
+                    let request = WeatherRequest {
+                        config: forecast_config,
+                        prev_hourly: forecast_clone
+                            .as_ref()
+                            .map(|f| f.hourly.clone())
+                            .unwrap_or_default(),
+                        need_forecast,
+                    };
+                    *st.weather
+                        .request
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(request);
                 }
             }
 
