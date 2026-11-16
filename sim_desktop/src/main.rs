@@ -605,8 +605,12 @@ fn handle_request(
             if n == 0 {
                 break;
             }
+            let search_from = request_bytes.len().saturating_sub(3);
             request_bytes.extend_from_slice(&chunk[..n]);
-            if request_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+            if request_bytes[search_from..]
+                .windows(4)
+                .any(|w| w == b"\r\n\r\n")
+            {
                 break;
             }
         }
