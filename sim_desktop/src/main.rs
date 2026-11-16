@@ -18,7 +18,7 @@ use qrcode::render::svg as svg_render;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -28,8 +28,8 @@ use std::ops::Neg;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration as StdDuration;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration as StdDuration, SystemTime};
 
 const DEFAULT_LATITUDE: f64 = 58.0105;
 const DEFAULT_LONGITUDE: f64 = 56.2502;
@@ -4451,26 +4451,67 @@ fn load_sensors(
     Ok(Sensors { outdoor, indoor })
 }
 
+struct AudioDirCache {
+    modified: Option<SystemTime>,
+    files: HashSet<String>,
+    variants: HashMap<String, Vec<String>>,
+}
+
+static AUDIO_DIR_CACHE: LazyLock<Mutex<HashMap<PathBuf, AudioDirCache>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn resolve_audio(data_dir: &Path, voice_dir: &str, token: &str) -> Option<PathBuf> {
     let directory = data_dir.join(voice_dir);
-    let direct = directory.join(format!("{token}.wav"));
-    if direct.exists() {
-        return Some(direct);
-    }
+    let modified = fs::metadata(&directory)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok());
 
-    let mut variants = Vec::new();
-    for index in 0..32 {
-        let path = directory.join(format!("{token}_{index}.wav"));
-        if path.exists() {
-            variants.push(path);
+    let mut cache = AUDIO_DIR_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = cache
+        .entry(directory.clone())
+        .or_insert_with(|| AudioDirCache {
+            modified: None,
+            files: HashSet::new(),
+            variants: HashMap::new(),
+        });
+    if entry.modified != modified {
+        entry.modified = modified;
+        entry.files.clear();
+        entry.variants.clear();
+        if let Ok(read_dir) = fs::read_dir(&directory) {
+            for file in read_dir.flatten() {
+                let path = file.path();
+                if path.extension().and_then(|extension| extension.to_str()) != Some("wav") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                entry.files.insert(format!("{stem}.wav"));
+                if let Some((base, suffix)) = stem.rsplit_once('_')
+                    && !base.is_empty()
+                    && !suffix.is_empty()
+                    && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    entry
+                        .variants
+                        .entry(base.to_owned())
+                        .or_default()
+                        .push(format!("{stem}.wav"));
+                }
+            }
         }
     }
-    if variants.is_empty() {
-        None
-    } else {
-        let mut rng = rand::thread_rng();
-        variants.choose(&mut rng).cloned()
+
+    let direct = format!("{token}.wav");
+    if entry.files.contains(&direct) {
+        return Some(directory.join(direct));
     }
+    let variants = entry.variants.get(token)?;
+    let mut rng = rand::thread_rng();
+    variants.choose(&mut rng).map(|file| directory.join(file))
 }
 
 fn resolve_tokens_to_paths(data_dir: &Path, voice_dir: &str, tokens: &[String]) -> Vec<PathBuf> {
