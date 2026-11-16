@@ -33,6 +33,7 @@ PCEN_ALPHA = 1.0
 PCEN_SCALE = 40.0
 PCEN_EPSILON = 1.0e-12
 
+DATASET_VERSION = 3
 WAKE_LEN = 49
 COMMAND_LEN = 110
 COMMAND_LABELS = [
@@ -301,11 +302,16 @@ def pad_to(frames: np.ndarray, length: int, left: int = 0) -> np.ndarray:
     return out
 
 
-def active_frames(frames: np.ndarray, threshold: float = -20.0) -> tuple[int, int]:
+def active_frames(frames: np.ndarray, threshold_db: float = -25.0) -> tuple[int, int]:
+    """Return the first/last frame whose PCEN energy is within `threshold_db` of the peak."""
     if frames.shape[0] == 0:
         return 0, 0
-    energy = np.mean((frames.astype(np.float32) + 128.0) ** 2, axis=1)
-    active = np.where(energy > (128.0 + threshold) ** 2 * 0.1)[0]
+    energy = np.mean(frames.astype(np.float32) ** 2, axis=1)
+    peak = float(energy.max())
+    if peak <= 0.0:
+        return 0, frames.shape[0]
+    threshold = peak * (10.0 ** (threshold_db / 10.0))
+    active = np.where(energy > threshold)[0]
     if active.size == 0:
         return 0, frames.shape[0]
     return int(active[0]), int(active[-1]) + 1
@@ -364,7 +370,7 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
                         frames = features(variant)
                         if frames.shape[0] < 12:
                             continue
-                        start, _ = active_frames(frames, threshold=-45.0)
+                        start, _ = active_frames(frames, threshold_db=-25.0)
                         for lead in [2, 8, 14, 20, 26, 32]:
                             window_start = max(0, start - lead)
                             window = pad_to(frames[window_start:], WAKE_LEN)
@@ -384,7 +390,7 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
             frames = features(variant)
             if frames.shape[0] < 12:
                 continue
-            start, _ = active_frames(frames, threshold=-45.0)
+            start, _ = active_frames(frames, threshold_db=-25.0)
             for lead in [2, 6, 10, 14, 20, 26, 32]:
                 window_start = max(0, start - lead)
                 window = pad_to(frames[window_start:], WAKE_LEN)
@@ -535,7 +541,7 @@ def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
                         frames = features(variant)
                         if frames.shape[0] == 0:
                             continue
-                        start, _ = active_frames(frames, threshold=-45.0)
+                        start, _ = active_frames(frames, threshold_db=-25.0)
                         for lead in [4, 12, 20, 28, 36]:
                             lead_frames = max(0, lead + rng.randint(-3, 3))
                             window_start = max(0, start - lead_frames)
@@ -674,7 +680,11 @@ def calibrate(net: CompactNet, samples: np.ndarray) -> dict[str, float]:
             inputs_max[index] = max(inputs_max[index], float(args[0].abs().max()))
 
         def post_hook(_module, _args, output, index=index):
-            outputs_max[index] = max(outputs_max[index], float(output.abs().max()))
+            # The Rust graph applies ReLU before requantising to int8, so the
+            # calibration range must be measured on non-negative activations.
+            outputs_max[index] = max(
+                outputs_max[index], float(output.clamp(min=0.0).abs().max())
+            )
 
         hooks.append(conv.register_forward_pre_hook(pre_hook))
         hooks.append(conv.register_forward_hook(post_hook))
@@ -682,12 +692,13 @@ def calibrate(net: CompactNet, samples: np.ndarray) -> dict[str, float]:
         net(torch.from_numpy(samples[start : start + 24].astype(np.float32) / 127.0).permute(0, 2, 1))
     for hook in hooks:
         hook.remove()
-    # First layer input is the raw PCEN range.
-    inputs_max[0] = 1.0
-    return {
-        "inputs": [max(value, 1e-4) / 127.0 for value in inputs_max],
-        "outputs": [max(value, 1e-4) / 127.0 for value in outputs_max],
-    }
+    # First layer input is the raw PCEN range. Every following layer consumes
+    # the previous layer's quantised output, so its input scale must equal the
+    # previous output scale rather than a separately measured activation range.
+    input_scales = [1.0 / 127.0]
+    output_scales = [max(value, 1e-4) / 127.0 for value in outputs_max]
+    input_scales.extend(output_scales[:-1])
+    return {"inputs": input_scales, "outputs": output_scales}
 
 
 def rust_f32(value: float) -> str:
@@ -793,18 +804,30 @@ def main() -> None:
 
     wake_cache = WORK_DIR / "wake_dataset_v2.npz"
     command_cache = WORK_DIR / "command_dataset.npz"
-    if args.reuse and wake_cache.exists() and command_cache.exists():
+    reuse = args.reuse and wake_cache.exists() and command_cache.exists()
+    if reuse:
         wake_data = np.load(wake_cache)
-        wake_x, wake_y = wake_data["x"], wake_data["y"]
         command_data = np.load(command_cache)
+        reuse = (
+            int(wake_data.get("version", -1)) == DATASET_VERSION
+            and int(command_data.get("version", -1)) == DATASET_VERSION
+            and int(wake_data.get("seed", -1)) == args.seed
+            and int(command_data.get("seed", -1)) == args.seed
+        )
+    if reuse:
+        wake_x, wake_y = wake_data["x"], wake_data["y"]
         command_x, command_y = command_data["x"], command_data["y"]
     else:
         print("building command dataset ...")
         command_x, command_y = build_command_set(rng)
-        np.savez_compressed(command_cache, x=command_x, y=command_y)
+        np.savez_compressed(
+            command_cache, x=command_x, y=command_y, version=DATASET_VERSION, seed=args.seed
+        )
         print("building wake-word dataset ...")
         wake_x, wake_y = build_wake_set(rng)
-        np.savez_compressed(wake_cache, x=wake_x, y=wake_y)
+        np.savez_compressed(
+            wake_cache, x=wake_x, y=wake_y, version=DATASET_VERSION, seed=args.seed
+        )
 
     print(f"wake samples: {wake_x.shape}, positives: {int(wake_y.sum())}")
     print(f"command samples: {command_x.shape}, classes: {len(COMMAND_LABELS) + 1}")
