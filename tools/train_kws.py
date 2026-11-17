@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import random
 import subprocess
 import wave
@@ -33,7 +34,7 @@ PCEN_ALPHA = 1.0
 PCEN_SCALE = 40.0
 PCEN_EPSILON = 1.0e-12
 
-DATASET_VERSION = 4
+DATASET_VERSION = 5
 WAKE_LEN = 49
 COMMAND_LEN = 110
 COMMAND_LABELS = [
@@ -125,6 +126,65 @@ def espeak(text: str, path: Path, speed: int, pitch: int, amplitude: int, voice:
     return True
 
 
+SILERO_FALLBACK_SPEAKERS = ["aidar", "baya", "kseniya", "xenia", "eugene"]
+_SILERO_STATE: tuple[object, list[str]] | None | bool = False
+
+
+def load_silero() -> tuple[object, list[str]] | None:
+    """Load Silero ru TTS once; return None when offline/unavailable."""
+    global _SILERO_STATE
+    if _SILERO_STATE is not False:
+        return _SILERO_STATE  # type: ignore[return-value]
+    if os.environ.get("KWS_DISABLE_SILERO"):
+        _SILERO_STATE = None
+        return None
+    try:
+        model, _ = torch.hub.load(
+            "snakers4/silero-models",
+            "silero_tts",
+            language="ru",
+            speaker="v4_ru",
+            trust_repo=True,
+            skip_validation=True,
+        )
+        speakers = [str(item) for item in getattr(model, "speakers", [])]
+        _SILERO_STATE = (model, speakers or SILERO_FALLBACK_SPEAKERS)
+        print(f"silero: loaded ru voices: {', '.join(_SILERO_STATE[1])}")
+    except Exception as error:  # noqa: BLE001 - any backend failure means fallback
+        print(f"silero: unavailable ({error}); using espeak-ng positives")
+        _SILERO_STATE = None
+    return _SILERO_STATE
+
+
+def apply_random_voice(rng: random.Random, speakers: list[str]) -> str:
+    return speakers[rng.randrange(len(speakers))]
+
+
+def silero_tts(
+    text: str, path: Path, rng: random.Random, model: object, speakers: list[str], tempo: float
+) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".silero.wav")
+    speaker = apply_random_voice(rng, speakers)
+    try:
+        model.save_wav(  # type: ignore[attr-defined]
+            text=text,
+            speaker=speaker,
+            sample_rate=48_000,
+            audio_path=str(tmp),
+        )
+        samples = read_wav(tmp)
+        if abs(tempo - 1.0) > 0.01:
+            samples = resample_poly(samples, int(round(1000 * tempo)), 1000).astype(np.float32)
+        write_wav(path, samples)
+    except Exception as error:  # noqa: BLE001
+        print(f"silero: synthesis failed ({error}); skipping {text!r}")
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
+
+
 def trim(samples: np.ndarray, threshold: float = 0.004) -> np.ndarray:
     if samples.size == 0:
         return samples
@@ -186,12 +246,21 @@ def noise_bank() -> list[np.ndarray]:
     return _NOISE_BANK
 
 
-def mic_profile(samples: np.ndarray, rng: random.Random) -> np.ndarray:
-    """Apply the INMP441/room transfer profile to TTS or clean speech."""
+def mic_profile(
+    samples: np.ndarray, rng: random.Random, apply_filters: bool = True
+) -> np.ndarray:
+    """Apply the INMP441/room transfer profile to TTS or clean speech.
+
+    Live board recordings already contain the microphone/room response; they
+    should only receive echo/noise augmentation, not a second band-pass.
+    """
     if samples.size < 256:
         return samples
-    filtered = sosfiltfilt(_HP_SOS, samples).astype(np.float32)
-    filtered = sosfiltfilt(_LP_SOS, filtered).astype(np.float32)
+    if apply_filters:
+        filtered = sosfiltfilt(_HP_SOS, samples).astype(np.float32)
+        filtered = sosfiltfilt(_LP_SOS, filtered).astype(np.float32)
+    else:
+        filtered = samples.astype(np.float32)
     filtered = add_echo(filtered, rng.randint(12, 35), rng.uniform(0.04, 0.16))
     filtered = add_echo(filtered, rng.randint(45, 110), rng.uniform(0.02, 0.12))
     bank = noise_bank()
@@ -217,8 +286,8 @@ def augment(samples: np.ndarray, rng: random.Random, strength: int = 3) -> list[
     variants = [samples]
     for _ in range(strength):
         variant = samples.copy()
-        if rng.random() < 0.5:
-            variant = pitch_shift(variant, rng.uniform(0.86, 1.16))
+        if rng.random() < 0.30:
+            variant = pitch_shift(variant, rng.uniform(0.80, 1.35))
         if rng.random() < 0.45:
             factor = rng.uniform(0.85, 1.18)
             variant = resample_poly(variant, 1000, int(round(1000 * factor))).astype(np.float32)
@@ -352,6 +421,13 @@ HARD_NEGATIVES = [
 ]
 
 
+def with_preroll(samples: np.ndarray, rng: random.Random) -> np.ndarray:
+    """Keep room tone before speech so wake windows include the activation onset."""
+    seconds = rng.uniform(0.25, 0.6)
+    level = rng.uniform(0.0, 0.003)
+    return np.concatenate([silence(rng, seconds, level), samples]).astype(np.float32)
+
+
 def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     x_list, y_list, g_list = [], [], []
     group = 0
@@ -380,6 +456,32 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarr
                             y_list.append(1)
                             g_list.append(group)
 
+    silero = load_silero()
+    if silero is not None:
+        silero_model, silero_speakers = silero
+        for word in words:
+            for tempo in [0.92, 1.0, 1.08]:
+                for take in range(6):
+                    group += 1
+                    tmp = WORK_DIR / "wake_silero" / f"silero_{group}.wav"
+                    if not silero_tts(
+                        word, tmp, rng, silero_model, silero_speakers, tempo
+                    ):
+                        continue
+                    base = mic_profile(trim(read_wav(tmp)), rng)
+                    if base.size < FRAME_LEN + FRAME_STEP:
+                        continue
+                    for variant in augment(base, rng, strength=3):
+                        frames = features(variant)
+                        if frames.shape[0] < 12:
+                            continue
+                        start, _ = active_frames(frames, threshold_db=-25.0)
+                        for lead in [2, 8, 14, 20, 26, 32]:
+                            window_start = max(0, start - lead)
+                            x_list.append(pad_to(frames[window_start:], WAKE_LEN))
+                            y_list.append(1)
+                            g_list.append(group)
+
     # Real INMP441 recordings from the board: speaker-independent positive anchor.
     for path in sorted(LIVE_WAKE_DIR.glob("*.wav")):
         group += 1
@@ -389,19 +491,18 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarr
             continue
         if samples.size < int(0.55 * SAMPLE_RATE):
             continue
-        base = mic_profile(trim(samples), rng)
-        for variant in augment(base, rng, strength=4):
+        base = mic_profile(with_preroll(trim(samples), rng), rng, apply_filters=False)
+        for variant in augment(base, rng, strength=5):
             frames = features(variant)
             if frames.shape[0] < 12:
                 continue
             start, _ = active_frames(frames, threshold_db=-25.0)
-            for lead in [2, 6, 10, 14, 20, 26, 32]:
+            for lead in [2, 6, 10, 14, 20, 26, 32, 38]:
                 window_start = max(0, start - lead)
                 window = pad_to(frames[window_start:], WAKE_LEN)
-                for _ in range(3):
-                    x_list.append(window)
-                    y_list.append(1)
-                    g_list.append(group)
+                x_list.append(window)
+                y_list.append(1)
+                g_list.append(group)
 
     # Phonetically close phrases that must not wake the station.
     for word in ["синоптики", "синоптика", "синоптику", "прогноз", "погода", "температура"]:
@@ -925,11 +1026,12 @@ def main() -> None:
     command_cal = calibrate(command_net, command_x)
     torch.save(wake_net.state_dict(), WORK_DIR / "wake_net.pt")
     torch.save(command_net.state_dict(), WORK_DIR / "command_net.pt")
+    command_quant = quantize_net(command_net, command_cal)
     np.savez(
         WORK_DIR / "command_quant.npz",
-        **{f"w{index}": layer["weights"] for index, layer in enumerate(quantize_net(command_net, command_cal)["layers"])},
-        fc_w=quantize_net(command_net, command_cal)["fc_w"],
-        fc_b=quantize_net(command_net, command_cal)["fc_b"],
+        **{f"w{index}": layer["weights"] for index, layer in enumerate(command_quant["layers"])},
+        fc_w=command_quant["fc_w"],
+        fc_b=command_quant["fc_b"],
     )
     header = (
         "// Auto-generated by tools/train_kws.py. Do not edit by hand.\n"
