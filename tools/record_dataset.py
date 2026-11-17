@@ -25,6 +25,7 @@ from pcm_capture import (
     open_serial,
     play_wav,
     send_mode,
+    signal_stats,
     transfer_rate,
     write_wav,
 )
@@ -58,6 +59,12 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--noise", action="store_true", help="record long background takes")
     parser.add_argument("--play", action="store_true", help="play every take")
+    parser.add_argument(
+        "--play-gain",
+        type=float,
+        default=4.0,
+        help="playback gain only; WAV files stay unamplified",
+    )
     parser.add_argument("--redo", action="store_true", help="allow re-recording the last take")
     args = parser.parse_args()
 
@@ -117,13 +124,15 @@ def main() -> int:
                 path = output_dir / f"{prefix}_{index:03d}.wav"
                 write_wav(path, pcm)
                 rate = transfer_rate(len(pcm), reader.packets, seconds)
+                rms, clip_pct = signal_stats(pcm)
                 print(
                     f"  записано: {path.name} "
                     f"({len(pcm) / 2 / SAMPLE_RATE:.2f} с, пакетов={reader.packets}, "
-                    f"потеряно={reader.lost}, байт/с={rate:.0f})"
+                    f"потеряно={reader.lost}, байт/с={rate:.0f}, "
+                    f"rms={rms:.0f}, clip_pct={clip_pct:.2f})"
                 )
                 if args.play:
-                    play_wav(path)
+                    play_wav(path, args.play_gain)
                 if not args.redo:
                     break
                 try:

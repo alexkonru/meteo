@@ -7,10 +7,12 @@ Firmware frame format (little endian):
 from __future__ import annotations
 
 import glob
+import math
 import struct
 import subprocess
 import shutil
 import sys
+import tempfile
 import time
 import wave
 from pathlib import Path
@@ -137,6 +139,15 @@ class PcmReader:
         return bytes(pcm)
 
 
+def signal_stats(pcm: bytes) -> tuple[float, float]:
+    if len(pcm) < 2:
+        return 0.0, 0.0
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+    clipped = sum(sample >= 32_767 or sample <= -32_768 for sample in samples)
+    return rms, clipped * 100.0 / len(samples)
+
+
 def drop_first_second(pcm: bytes) -> bytes:
     skip = SAMPLE_RATE * 2
     return pcm[skip:] if len(pcm) > skip else b""
@@ -151,18 +162,43 @@ def write_wav(path: Path, pcm: bytes) -> None:
         handle.writeframes(pcm)
 
 
-def play_wav(path: Path) -> None:
-    for player in ("paplay", "aplay", "ffplay"):
-        executable = shutil.which(player)
-        if not executable:
-            continue
-        if player == "ffplay":
-            command = [executable, "-nodisp", "-autoexit", "-loglevel", "quiet", str(path)]
-        else:
-            command = [executable, str(path)]
-        subprocess.run(command, check=False)
-        return
-    print("нет плеера: установи pulseaudio-utils / alsa-utils / ffmpeg", file=sys.stderr)
+def play_wav(path: Path, gain: float = 1.0) -> None:
+    play_path = path
+    boosted: Path | None = None
+    if gain > 1.0:
+        with wave.open(str(path), "rb") as source:
+            params = source.getparams()
+            frames = source.readframes(source.getnframes())
+        if params.sampwidth == 2 and params.nchannels == 1:
+            samples = struct.unpack(f"<{len(frames) // 2}h", frames)
+            amplified = [
+                max(-32_768, min(32_767, int(round(sample * gain)))) for sample in samples
+            ]
+            boosted = Path(tempfile.mkstemp(prefix="mic_play_", suffix=".wav")[1])
+            write_wav(boosted, struct.pack(f"<{len(amplified)}h", *amplified))
+            play_path = boosted
+    try:
+        for player in ("paplay", "aplay", "ffplay"):
+            executable = shutil.which(player)
+            if not executable:
+                continue
+            if player == "ffplay":
+                command = [
+                    executable,
+                    "-nodisp",
+                    "-autoexit",
+                    "-loglevel",
+                    "quiet",
+                    str(play_path),
+                ]
+            else:
+                command = [executable, str(play_path)]
+            subprocess.run(command, check=False)
+            return
+        print("нет плеера: установи pulseaudio-utils / alsa-utils / ffmpeg", file=sys.stderr)
+    finally:
+        if boosted is not None:
+            boosted.unlink(missing_ok=True)
 
 
 def transfer_rate(pcm_bytes: int, packets: int, seconds: float) -> float:

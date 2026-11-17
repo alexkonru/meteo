@@ -37,6 +37,12 @@ def main() -> int:
     parser.add_argument("--baud", type=int, default=BAUD)
     parser.add_argument("--seconds", type=float, default=6.0, help="capture duration")
     parser.add_argument("--out", type=Path, default=Path("/tmp/mic_check.wav"))
+    parser.add_argument(
+        "--play-gain",
+        type=float,
+        default=4.0,
+        help="playback gain only; the WAV file stays unamplified",
+    )
     args = parser.parse_args()
 
     ports = candidate_ports(args.port)
@@ -76,7 +82,7 @@ def main() -> int:
         )
         print(f"сохранено: {args.out}")
         print("воспроизвожу...")
-        play_wav(args.out)
+        play_wav(args.out, args.play_gain)
         return 0
 
     print(f"PCMB не найден: {last_error}", file=sys.stderr)
