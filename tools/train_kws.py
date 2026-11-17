@@ -11,6 +11,7 @@ import argparse
 import math
 import os
 import random
+import re
 import subprocess
 import wave
 from pathlib import Path
@@ -34,7 +35,7 @@ PCEN_ALPHA = 1.0
 PCEN_SCALE = 40.0
 PCEN_EPSILON = 1.0e-12
 
-DATASET_VERSION = 5
+DATASET_VERSION = 6
 WAKE_LEN = 49
 COMMAND_LEN = 110
 COMMAND_LABELS = [
@@ -57,6 +58,8 @@ ROOT = Path(__file__).resolve().parent.parent
 AUDIO_DIR = ROOT / "sdcard_voices"
 LIVE_WAKE_DIR = ROOT / "audio" / "live_wake"
 LIVE_NOISE_DIR = ROOT / "audio" / "live_noise"
+LIVE_COMMANDS_DIR = ROOT / "audio" / "live_commands"
+LIVE_NEGATIVE_DIR = ROOT / "audio" / "live_negative"
 WORK_DIR = Path("/tmp/kws_train")
 ESPEAK = "espeak-ng"
 
@@ -126,7 +129,16 @@ def espeak(text: str, path: Path, speed: int, pitch: int, amplitude: int, voice:
     return True
 
 
-SILERO_FALLBACK_SPEAKERS = ["aidar", "baya", "kseniya", "xenia", "eugene"]
+SILERO_FALLBACK_SPEAKERS = [
+    "aidar",
+    "baya",
+    "kseniya",
+    "xenia",
+    "eugene",
+    "irina",
+    "ruslan",
+    "natasha",
+]
 _SILERO_STATE: tuple[object, list[str]] | None | bool = False
 
 
@@ -161,11 +173,17 @@ def apply_random_voice(rng: random.Random, speakers: list[str]) -> str:
 
 
 def silero_tts(
-    text: str, path: Path, rng: random.Random, model: object, speakers: list[str], tempo: float
+    text: str,
+    path: Path,
+    rng: random.Random,
+    model: object,
+    speakers: list[str],
+    tempo: float,
+    speaker: str | None = None,
 ) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".silero.wav")
-    speaker = apply_random_voice(rng, speakers)
+    speaker = speaker or apply_random_voice(rng, speakers)
     try:
         model.save_wav(  # type: ignore[attr-defined]
             text=text,
@@ -421,16 +439,26 @@ HARD_NEGATIVES = [
 ]
 
 
-def with_preroll(samples: np.ndarray, rng: random.Random) -> np.ndarray:
-    """Keep room tone before speech so wake windows include the activation onset."""
-    seconds = rng.uniform(0.25, 0.6)
-    level = rng.uniform(0.0, 0.003)
-    return np.concatenate([silence(rng, seconds, level), samples]).astype(np.float32)
+def with_preroll(samples: np.ndarray, rng: random.Random, seconds: float = 0.4) -> np.ndarray:
+    """Keep room tone before speech so PCEN starts like it does on the board."""
+    n = int(SAMPLE_RATE * seconds)
+    bank = noise_bank()
+    if bank:
+        src = bank[rng.randrange(len(bank))]
+        start = rng.randrange(max(1, src.size - n))
+        pre = src[start : start + n]
+        if pre.size < n:
+            pre = np.pad(pre, (0, n - pre.size))
+        pre = pre * rng.uniform(0.3, 1.0)
+    else:
+        pre = silence(rng, seconds, rng.uniform(0.0005, 0.005))
+    return np.concatenate([pre, samples]).astype(np.float32)
 
 
 def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     x_list, y_list, g_list = [], [], []
     group = 0
+    source_counts = {"espeak": 0, "silero": 0, "live_wake": 0}
     words = ["синоптик", "Синоптик!", "синоптик,", "эй синоптик"]
     voices = ["ru", "ru-cl", "ru-lv"]
     for voice in voices:
@@ -441,7 +469,7 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarr
                     tmp = WORK_DIR / "wake" / f"wake_{len(x_list)}.wav"
                     if not espeak(word, tmp, speed, pitch, 170, voice):
                         continue
-                    base = mic_profile(trim(read_wav(tmp)), rng)
+                    base = with_preroll(mic_profile(trim(read_wav(tmp)), rng), rng)
                     if base.size < FRAME_LEN + FRAME_STEP:
                         continue
                     for variant in augment(base, rng, strength=3):
@@ -455,20 +483,35 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarr
                             x_list.append(window)
                             y_list.append(1)
                             g_list.append(group)
+                            source_counts["espeak"] += 1
 
     silero = load_silero()
     if silero is not None:
         silero_model, silero_speakers = silero
+        silero_groups: dict[tuple[str, str, float], int] = {}
+        silero_index = 0
         for word in words:
-            for tempo in [0.92, 1.0, 1.08]:
-                for take in range(6):
-                    group += 1
-                    tmp = WORK_DIR / "wake_silero" / f"silero_{group}.wav"
+            for tempo in [0.88, 0.94, 1.0, 1.06, 1.14]:
+                for _take in range(16):
+                    speaker = apply_random_voice(rng, silero_speakers)
+                    key = (speaker, word, tempo)
+                    if key not in silero_groups:
+                        group += 1
+                        silero_groups[key] = group
+                    group_id = silero_groups[key]
+                    silero_index += 1
+                    tmp = WORK_DIR / "wake_silero" / f"silero_{silero_index}.wav"
                     if not silero_tts(
-                        word, tmp, rng, silero_model, silero_speakers, tempo
+                        word,
+                        tmp,
+                        rng,
+                        silero_model,
+                        silero_speakers,
+                        tempo,
+                        speaker=speaker,
                     ):
                         continue
-                    base = mic_profile(trim(read_wav(tmp)), rng)
+                    base = with_preroll(mic_profile(trim(read_wav(tmp)), rng), rng)
                     if base.size < FRAME_LEN + FRAME_STEP:
                         continue
                     for variant in augment(base, rng, strength=3):
@@ -480,7 +523,8 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarr
                             window_start = max(0, start - lead)
                             x_list.append(pad_to(frames[window_start:], WAKE_LEN))
                             y_list.append(1)
-                            g_list.append(group)
+                            g_list.append(group_id)
+                            source_counts["silero"] += 1
 
     # Real INMP441 recordings from the board: speaker-independent positive anchor.
     for path in sorted(LIVE_WAKE_DIR.glob("*.wav")):
@@ -491,7 +535,7 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarr
             continue
         if samples.size < int(0.55 * SAMPLE_RATE):
             continue
-        base = mic_profile(with_preroll(trim(samples), rng), rng, apply_filters=False)
+        base = with_preroll(mic_profile(trim(samples), rng, apply_filters=False), rng)
         for variant in augment(base, rng, strength=5):
             frames = features(variant)
             if frames.shape[0] < 12:
@@ -503,6 +547,7 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarr
                 x_list.append(window)
                 y_list.append(1)
                 g_list.append(group)
+                source_counts["live_wake"] += 1
 
     # Phonetically close phrases that must not wake the station.
     for word in ["синоптики", "синоптика", "синоптику", "прогноз", "погода", "температура"]:
@@ -641,6 +686,10 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarr
         y_list.append(0)
         g_list.append(group)
 
+    print(
+        "wake positive windows by source: "
+        + ", ".join(f"{name}={count}" for name, count in source_counts.items())
+    )
     return (
         np.stack(x_list).astype(np.int8),
         np.array(y_list, dtype=np.int64),
@@ -648,9 +697,59 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarr
     )
 
 
+def command_label_index(path: Path) -> int | None:
+    match = re.search(r"cmd[_-]?(\d{1,2})", path.stem)
+    if match is None:
+        match = re.search(r"cmd[_-]?(\d{1,2})", path.parent.name)
+    if match is None:
+        return None
+    index = int(match.group(1)) - 1
+    return index if 0 <= index < len(COMMAND_LABELS) else None
+
+
+def add_unknown_windows(
+    x_list: list[np.ndarray],
+    y_list: list[int],
+    g_list: list[int],
+    frames: np.ndarray,
+    group: int,
+    rng: random.Random,
+    count: int,
+    starts: list[int] | None = None,
+) -> int:
+    if frames.shape[0] == 0:
+        return 0
+    added = 0
+    for index in range(count):
+        if frames.shape[0] >= COMMAND_LEN:
+            if starts is not None and index < len(starts):
+                start = max(0, min(starts[index], frames.shape[0] - COMMAND_LEN))
+            else:
+                start = rng.randint(0, frames.shape[0] - COMMAND_LEN)
+            window = frames[start : start + COMMAND_LEN]
+        else:
+            left = rng.randint(0, COMMAND_LEN - frames.shape[0])
+            window = pad_to(frames, COMMAND_LEN, left)
+        x_list.append(window)
+        y_list.append(UNKNOWN_INDEX)
+        g_list.append(group)
+        added += 1
+    return added
+
+
 def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     x_list, y_list, g_list = [], [], []
     group = 0
+    source_counts = {
+        "espeak": 0,
+        "live_commands": 0,
+        "base_unknown": 0,
+        "silence": 0,
+        "live_noise": 0,
+        "wake_tail": 0,
+        "live_negative": 0,
+        "shifted_command": 0,
+    }
     for label_index, text in enumerate(COMMAND_LABELS):
         for voice in ["ru", "ru-cl", "ru-lv"]:
             for speed in [95, 115, 135, 155, 175]:
@@ -659,7 +758,7 @@ def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.nd
                     tmp = WORK_DIR / "commands" / f"cmd_{label_index}_{len(x_list)}.wav"
                     if not espeak(text, tmp, speed, pitch, 175, voice):
                         continue
-                    base = mic_profile(trim(read_wav(tmp)), rng)
+                    base = with_preroll(mic_profile(trim(read_wav(tmp)), rng), rng)
                     if base.size < FRAME_LEN:
                         continue
                     for variant in augment(base, rng, strength=3):
@@ -674,6 +773,37 @@ def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.nd
                             x_list.append(window)
                             y_list.append(label_index)
                             g_list.append(group)
+                            source_counts["espeak"] += 1
+
+    # Live command positives and deliberately shifted windows for `unknown`.
+    for path in sorted(LIVE_COMMANDS_DIR.glob("*.wav")):
+        label_index = command_label_index(path)
+        if label_index is None:
+            print(f"live command skipped (no cmd_NN prefix): {path}")
+            continue
+        group += 1
+        try:
+            samples = read_wav(path)
+        except Exception:
+            continue
+        if samples.size < int(0.55 * SAMPLE_RATE):
+            continue
+        base = with_preroll(mic_profile(trim(samples), rng, apply_filters=False), rng)
+        for variant in augment(base, rng, strength=5):
+            frames = features(variant)
+            if frames.shape[0] < 12:
+                continue
+            start, end = active_frames(frames, threshold_db=-25.0)
+            for lead in [4, 8, 12, 18, 24, 32, 38]:
+                window_start = max(0, start - lead)
+                x_list.append(pad_to(frames[window_start:], COMMAND_LEN))
+                y_list.append(label_index)
+                g_list.append(group)
+                source_counts["live_commands"] += 1
+            shifted = [start + int((end - start) * fraction) for fraction in (0.5, 0.75, 0.95)]
+            source_counts["shifted_command"] += add_unknown_windows(
+                x_list, y_list, g_list, frames, group, rng, len(shifted), shifted
+            )
 
     speech_files = sorted(AUDIO_DIR.glob("voice_*/*.wav"))
     rng.shuffle(speech_files)
@@ -703,6 +833,49 @@ def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.nd
                 x_list.append(pad_to(frames, COMMAND_LEN, rng.randint(0, COMMAND_LEN - frames.shape[0])))
             y_list.append(UNKNOWN_INDEX)
             g_list.append(group)
+            source_counts["base_unknown"] += 1
+
+    for path in sorted(LIVE_NOISE_DIR.glob("*.wav")):
+        group += 1
+        try:
+            samples = read_wav(path)
+        except Exception:
+            continue
+        frames = features(samples)
+        count = min(24, max(1, frames.shape[0] // COMMAND_LEN))
+        source_counts["live_noise"] += add_unknown_windows(
+            x_list, y_list, g_list, frames, group, rng, count
+        )
+
+    for path in sorted(LIVE_WAKE_DIR.glob("*.wav")):
+        group += 1
+        try:
+            samples = read_wav(path)
+        except Exception:
+            continue
+        frames = features(samples)
+        if frames.shape[0] < 12:
+            continue
+        start, end = active_frames(frames, threshold_db=-25.0)
+        if end <= start:
+            continue
+        starts = [
+            start + int((end - start) * fraction) for fraction in (0.35, 0.55, 0.75, 0.95)
+        ]
+        source_counts["wake_tail"] += add_unknown_windows(
+            x_list, y_list, g_list, frames, group, rng, len(starts), starts
+        )
+
+    for path in sorted(LIVE_NEGATIVE_DIR.glob("*.wav")):
+        group += 1
+        try:
+            samples = read_wav(path)
+        except Exception:
+            continue
+        frames = features(samples)
+        source_counts["live_negative"] += add_unknown_windows(
+            x_list, y_list, g_list, frames, group, rng, 4
+        )
 
     for index in range(420):
         group += 1
@@ -716,7 +889,12 @@ def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.nd
             x_list.append(pad_to(frames, COMMAND_LEN))
         y_list.append(UNKNOWN_INDEX)
         g_list.append(group)
+        source_counts["silence"] += 1
 
+    print(
+        "command windows by source: "
+        + ", ".join(f"{name}={count}" for name, count in source_counts.items())
+    )
     return (
         np.stack(x_list).astype(np.int8),
         np.array(y_list, dtype=np.int64),
@@ -895,8 +1073,7 @@ def quantize_net(net: CompactNet, calibration: dict[str, float]) -> dict:
     return {"layers": layers, "fc_w": fc_w, "fc_b": fc_b}
 
 
-def export(name: str, net: CompactNet, calibration: dict[str, float], labels: list[str]) -> str:
-    quant = quantize_net(net, calibration)
+def export(name: str, net: CompactNet, quant: dict, labels: list[str]) -> str:
     prefix = name.upper()
     channels = net.channels
     lines = [f"pub const {prefix}_CHANNELS: [usize; 5] = [{channels[0]},{channels[1]},{channels[2]},{channels[3]},{channels[4]}];"]
@@ -1026,7 +1203,17 @@ def main() -> None:
     command_cal = calibrate(command_net, command_x)
     torch.save(wake_net.state_dict(), WORK_DIR / "wake_net.pt")
     torch.save(command_net.state_dict(), WORK_DIR / "command_net.pt")
+    wake_quant = quantize_net(wake_net, wake_cal)
     command_quant = quantize_net(command_net, command_cal)
+    for name, quant in (("WAKE", wake_quant), ("COMMAND", command_quant)):
+        layers = quant["layers"]
+        chain_ok = all(
+            abs(layers[index]["in_scale"] - layers[index - 1]["out_scale"]) < 1.0e-6
+            for index in range(1, len(layers))
+        )
+        print(f"{name} scale chain: in[i]==out[i-1] -> {chain_ok}")
+        if not chain_ok:
+            raise RuntimeError(f"{name} scale chain is inconsistent")
     np.savez(
         WORK_DIR / "command_quant.npz",
         **{f"w{index}": layer["weights"] for index, layer in enumerate(command_quant["layers"])},
@@ -1037,8 +1224,8 @@ def main() -> None:
         "// Auto-generated by tools/train_kws.py. Do not edit by hand.\n"
         "// Quantised int8 weights for the «Синоптик» wake word and station commands.\n\n"
     )
-    body = export("WAKE", wake_net, wake_cal, ["background", "wake_word"]) + "\n\n"
-    body += export("COMMAND", command_net, command_cal, COMMAND_LABELS + ["unknown"])
+    body = export("WAKE", wake_net, wake_quant, ["background", "wake_word"]) + "\n\n"
+    body += export("COMMAND", command_net, command_quant, COMMAND_LABELS + ["unknown"])
     args.out.write_text(header + body + "\n", encoding="utf-8")
     print(f"wrote {args.out} ({args.out.stat().st_size} bytes)")
 
