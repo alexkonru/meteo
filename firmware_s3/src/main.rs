@@ -77,9 +77,21 @@ fn uart_println(args: fmt::Arguments) {
 fn mic_error_log(args: fmt::Arguments) {
     let now = Instant::now().as_millis() as u32;
     let last = MIC_LAST_ERROR_LOG_MS.load(Ordering::Relaxed);
-    if now.wrapping_sub(last) >= 1_000 {
+    if now.wrapping_sub(last) >= 2_000 {
         MIC_LAST_ERROR_LOG_MS.store(now, Ordering::Relaxed);
         uart_println(args);
+    }
+}
+
+fn wake_probe_log(raw: f32, rms: f32, vad: bool) {
+    let now = Instant::now().as_millis() as u32;
+    let last = MIC_LAST_WAKE_LOG_MS.load(Ordering::Relaxed);
+    if now.wrapping_sub(last) >= 200 {
+        MIC_LAST_WAKE_LOG_MS.store(now, Ordering::Relaxed);
+        uart_println(format_args!(
+            "wake: raw={:.2} rms={:.0} vad={}",
+            raw, rms, vad
+        ));
     }
 }
 
@@ -129,8 +141,8 @@ async fn mic_task(
 ) {
     let mut pipeline = Box::new(kws::VoicePipeline::new(MIC_GAIN_DB));
     pipeline.set_wake_stride(3);
-    let mut pop_buffer = alloc::vec![0u8; MIC_RX_BYTES];
-    let mut pending = alloc::vec![0u8; MIC_RX_BYTES + 8];
+    let mut pop_buffer = alloc::vec![0u8; MIC_POP_CHUNK];
+    let mut pending = alloc::vec![0u8; MIC_POP_CHUNK + 8];
     let mut pending_len = 0usize;
     let mut mono = [0i16; 320];
     let mut capture = [0i16; 320];
@@ -143,6 +155,9 @@ async fn mic_task(
         let mut transfer = match mic_rx.read_dma_circular(&mut *rx_buffer) {
             Ok(transfer) => transfer,
             Err(error) => {
+                pending_len = 0;
+                filled = 0;
+                dc_initialized = false;
                 MIC_DMA_ERR.fetch_add(1, Ordering::Relaxed);
                 mic_error_log(format_args!("mic: dma start error: {:?}", error));
                 Timer::after(EmbassyDuration::from_millis(100)).await;
@@ -158,6 +173,9 @@ async fn mic_task(
                 }
                 Ok(available) => available,
                 Err(error) => {
+                    pending_len = 0;
+                    filled = 0;
+                    dc_initialized = false;
                     MIC_DMA_ERR.fetch_add(1, Ordering::Relaxed);
                     mic_error_log(format_args!("mic: dma available error: {:?}", error));
                     break;
@@ -170,10 +188,13 @@ async fn mic_task(
                     available, MIC_RX_BYTES
                 ));
             }
-            let want = available.min(MIC_RX_BYTES);
+            let want = available.min(MIC_POP_CHUNK);
             let count = match transfer.pop(&mut pop_buffer[..want]) {
                 Ok(count) => count,
                 Err(error) => {
+                    pending_len = 0;
+                    filled = 0;
+                    dc_initialized = false;
                     MIC_DMA_ERR.fetch_add(1, Ordering::Relaxed);
                     mic_error_log(format_args!("mic: dma pop error: {:?}", error));
                     break;
@@ -195,8 +216,10 @@ async fn mic_task(
             pending_len += count;
             let complete = pending_len & !7;
             for frame in pending[..complete].chunks_exact(8) {
-                let left = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> 12;
-                let right = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) >> 12;
+                let left =
+                    i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> MIC_SHIFT;
+                let right =
+                    i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) >> MIC_SHIFT;
                 let _ = right;
                 let raw = left as f32;
                 if dc_initialized {
@@ -206,10 +229,15 @@ async fn mic_task(
                     dc_initialized = true;
                 }
                 let centered = raw - dc;
+                if !(-32_768.0..=32_767.0).contains(&centered) {
+                    MIC_CLIP_SAMPLES.fetch_add(1, Ordering::Relaxed);
+                }
+                MIC_PEAK_BITS.fetch_max(centered.abs().to_bits(), Ordering::Relaxed);
                 mono[filled] = centered.clamp(-32_768.0, 32_767.0) as i16;
                 capture[filled] = mono[filled];
                 filled += 1;
                 if filled == mono.len() {
+                    MIC_DC_BITS.store(dc.to_bits(), Ordering::Relaxed);
                     let block_start = Instant::now();
                     if let Some(previous) = last_block_start {
                         let gap = block_start.duration_since(previous).as_micros() as u32;
@@ -252,9 +280,18 @@ async fn mic_task(
                     VOICE_PROC_US_SUM.fetch_add(process_us, Ordering::Relaxed);
                     VOICE_PROC_US_MAX.fetch_max(process_us, Ordering::Relaxed);
                     let score = pipeline.last_score();
+                    let raw = pipeline.last_raw_score();
+                    let vad = pipeline.vad_active();
                     VOICE_MAX_SCORE_BITS.fetch_max(score.to_bits(), Ordering::Relaxed);
-                    VOICE_VAD.store(pipeline.vad_active(), Ordering::Relaxed);
+                    VOICE_MAX_RAW_BITS.fetch_max(raw.to_bits(), Ordering::Relaxed);
+                    VOICE_VAD.store(vad, Ordering::Relaxed);
                     VOICE_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                    if !events.wake_word
+                        && pipeline.state() == kws::VoicePipelineState::ListeningWakeWord
+                        && raw >= 0.25
+                    {
+                        wake_probe_log(raw, rms, vad);
+                    }
                     if events.wake_word {
                         uart_println(format_args!("WAKE_WORD detected! score={:.2}", score));
                         let payload = String::from("VOICE_EVENT:{\"event\":\"wake_word\"}");
@@ -263,9 +300,36 @@ async fn mic_task(
                     }
                     if events.command_ready {
                         let frames = pipeline.command_len();
-                        let heard = pipeline.command_had_speech();
+                        let speech = pipeline.command_speech_frames();
+                        let gate = if speech == 0 {
+                            Some(kws::CommandVerdict::NoSpeech)
+                        } else if speech < CMD_MIN_SPEECH_FRAMES || frames < CMD_MIN_WINDOW_FRAMES {
+                            Some(kws::CommandVerdict::TooShort)
+                        } else {
+                            None
+                        };
+                        let classify_start = Instant::now();
+                        let decision = match gate {
+                            Some(verdict) => kws::CommandDecision::rejected(verdict),
+                            None => pipeline.classify_command_decision(),
+                        };
+                        let classify_us = classify_start.elapsed().as_micros() as u32;
+                        if gate.is_none() {
+                            VOICE_CLASSIFY_US_MAX.fetch_max(classify_us, Ordering::Relaxed);
+                        }
+                        uart_println(format_args!(
+                            "cmd: len={} speech={} top1='{}' p={:.3} top2='{}' p={:.3} margin={:.3} verdict={}",
+                            frames,
+                            speech,
+                            decision.top1_label,
+                            decision.top1,
+                            decision.top2_label,
+                            decision.top2,
+                            decision.margin,
+                            decision.verdict.as_str()
+                        ));
                         let mut payload = String::new();
-                        if let Some((query, confidence)) = pipeline.classify_command() {
+                        if let Some((query, confidence)) = decision.accepted() {
                             uart_println(format_args!(
                                 "VOICE_CMD classified: query='{}' conf={:.2}",
                                 query, confidence
@@ -275,12 +339,18 @@ async fn mic_task(
                                 "VOICE_EVENT:{{\"event\":\"command\",\"query\":\"{}\",\"confidence\":{:.3}}}",
                                 query, confidence
                             );
-                        } else if heard {
-                            uart_println(format_args!("VOICE_CMD not understood, frames={frames}"));
-                            payload.push_str("VOICE_EVENT:{\"event\":\"not_understood\"}");
-                        } else {
-                            uart_println(format_args!("VOICE_CMD not heard"));
+                        } else if gate.is_some() {
+                            uart_println(format_args!(
+                                "VOICE_CMD not heard, reason={}",
+                                decision.verdict.as_str()
+                            ));
                             payload.push_str("VOICE_EVENT:{\"event\":\"not_heard\"}");
+                        } else {
+                            uart_println(format_args!(
+                                "VOICE_CMD not understood, reason={}",
+                                decision.verdict.as_str()
+                            ));
+                            payload.push_str("VOICE_EVENT:{\"event\":\"not_understood\"}");
                         }
                         uart_println(format_args!("{}", payload));
                         let _ = SENSOR_CHANNEL.try_send(payload);
@@ -303,7 +373,14 @@ async fn mic_task(
     }
 }
 
-const MIC_RX_BYTES: usize = 16_368;
+/// Сдвиг 24-битного сэмпла INMP441 в i16.
+/// >>12 давал потолок −24 dBFS и клиппинг близкой речи.
+/// >>14 → потолок −12 dBFS (запас 4×).
+const MIC_SHIFT: u32 = 14;
+/// Ring: 8 × 4092 = 256 ms of headroom for a ~114 ms CommandNet call.
+const MIC_RX_BYTES: usize = 32_736;
+/// Pop at most 2 × 4092 = 64 ms per iteration.
+const MIC_POP_CHUNK: usize = 8_184;
 const MIC_DC_ALPHA: f32 = 0.001;
 const MIC_MODE_RECOGNITION: u8 = 0;
 const MIC_MODE_PCM_DUMP: u8 = 1;
@@ -324,17 +401,25 @@ static WIFI_STATUS: AtomicU8 = AtomicU8::new(0);
 static SENSOR_CHANNEL: SyncChannel<EspRawMutex, String, 4> = SyncChannel::new();
 static VOICE_BLOCKS: AtomicU32 = AtomicU32::new(0);
 static VOICE_MAX_SCORE_BITS: AtomicU32 = AtomicU32::new(0);
+static VOICE_MAX_RAW_BITS: AtomicU32 = AtomicU32::new(0);
 static VOICE_VAD: AtomicBool = AtomicBool::new(false);
 static MIC_RMS_BITS: AtomicU32 = AtomicU32::new(0);
+static MIC_CLIP_SAMPLES: AtomicU32 = AtomicU32::new(0);
+static MIC_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
+static MIC_DC_BITS: AtomicU32 = AtomicU32::new(0);
 static MIC_POPS: AtomicU32 = AtomicU32::new(0);
 static MIC_DMA_NEAR_FULL: AtomicU32 = AtomicU32::new(0);
 static MIC_DMA_ERR: AtomicU32 = AtomicU32::new(0);
 static MIC_LAST_ERROR_LOG_MS: AtomicU32 = AtomicU32::new(0);
+static MIC_LAST_WAKE_LOG_MS: AtomicU32 = AtomicU32::new(0);
 static PCM_SEQ: AtomicU32 = AtomicU32::new(0);
 static MIC_MODE: AtomicU8 = AtomicU8::new(MIC_MODE_RECOGNITION);
 static VOICE_PROC_US_SUM: AtomicU32 = AtomicU32::new(0);
 static VOICE_PROC_US_MAX: AtomicU32 = AtomicU32::new(0);
+static VOICE_CLASSIFY_US_MAX: AtomicU32 = AtomicU32::new(0);
 static VOICE_BLOCK_GAP_US_MAX: AtomicU32 = AtomicU32::new(0);
+const CMD_MIN_SPEECH_FRAMES: usize = kws::CMD_MIN_SPEECH_FRAMES;
+const CMD_MIN_WINDOW_FRAMES: usize = kws::CMD_MIN_WINDOW_FRAMES;
 static UART: BlockingMutex<EspRawMutex, RefCell<Option<UartTx<'static, Blocking>>>> =
     BlockingMutex::new(RefCell::new(None));
 
@@ -1231,15 +1316,39 @@ async fn main(spawner: Spawner) -> ! {
             let process_max = VOICE_PROC_US_MAX.swap(0, Ordering::Relaxed);
             let gap_max = VOICE_BLOCK_GAP_US_MAX.swap(0, Ordering::Relaxed);
             let max_score = f32::from_bits(VOICE_MAX_SCORE_BITS.swap(0, Ordering::Relaxed));
+            let max_raw = f32::from_bits(VOICE_MAX_RAW_BITS.swap(0, Ordering::Relaxed));
             let vad = VOICE_VAD.load(Ordering::Relaxed);
             let rms = f32::from_bits(MIC_RMS_BITS.load(Ordering::Relaxed));
+            let peak = f32::from_bits(MIC_PEAK_BITS.swap(0, Ordering::Relaxed));
+            let dc = f32::from_bits(MIC_DC_BITS.load(Ordering::Relaxed));
+            let clip_samples = MIC_CLIP_SAMPLES.swap(0, Ordering::Relaxed);
+            let clip_pct = if blocks > 0 {
+                clip_samples as f32 * 100.0 / (blocks as f32 * 320.0)
+            } else {
+                0.0
+            };
             let pops = MIC_POPS.swap(0, Ordering::Relaxed);
             let near_full = MIC_DMA_NEAR_FULL.swap(0, Ordering::Relaxed);
             let dma_err = MIC_DMA_ERR.swap(0, Ordering::Relaxed);
+            let classify_us = VOICE_CLASSIFY_US_MAX.swap(0, Ordering::Relaxed);
             let process_avg = process_sum.checked_div(blocks).unwrap_or(0);
             uart_println(format_args!(
-                "mic: blocks={} avg_us={} max_us={} gap_max_us={} pops={} near_full={} dma_err={} rms={:.0} max_score={:.2} vad={}",
-                blocks, process_avg, process_max, gap_max, pops, near_full, dma_err, rms, max_score, vad
+                "mic: blocks={} avg_us={} max_us={} gap_max_us={} pops={} near_full={} dma_err={} rms={:.0} clip_pct={:.2} peak={:.0} dc={:.1} max_score={:.2} max_raw={:.2} classify_us={} vad={}",
+                blocks,
+                process_avg,
+                process_max,
+                gap_max,
+                pops,
+                near_full,
+                dma_err,
+                rms,
+                clip_pct,
+                peak,
+                dc,
+                max_score,
+                max_raw,
+                classify_us,
+                vad
             ));
         }
 

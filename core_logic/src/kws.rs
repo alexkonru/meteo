@@ -42,7 +42,13 @@ pub const WAKE_MEDIUM_THRESHOLD: f32 = 0.45;
 /// Alternative trigger: mean of the last two raw scores.
 pub const WAKE_AVERAGE_THRESHOLD: f32 = 0.55;
 /// Minimum softmax confidence for a captured command.
-pub const COMMAND_DECISION_THRESHOLD: f32 = 0.55;
+pub const COMMAND_DECISION_THRESHOLD: f32 = 0.75;
+/// Minimum gap between the best and second-best command class.
+pub const COMMAND_MARGIN_THRESHOLD: f32 = 0.30;
+/// Minimum number of speech frames in a command window (12 = 240 ms).
+pub const CMD_MIN_SPEECH_FRAMES: usize = 12;
+/// Minimum captured window length before classification (20 = 400 ms).
+pub const CMD_MIN_WINDOW_FRAMES: usize = 20;
 /// Frames skipped after activation so the acknowledgement does not become
 /// part of the command (30 frames = 600 ms).
 pub const CMD_WAKE_ACK_DELAY_FRAMES: usize = 30;
@@ -638,17 +644,100 @@ impl WakeModelTrait for WakeNetModel {
     }
 }
 
+/// Why a captured command window was accepted or rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandVerdict {
+    Accepted,
+    LowConf,
+    LowMargin,
+    Unknown,
+    TooShort,
+    NoSpeech,
+}
+
+impl CommandVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::LowConf => "low_conf",
+            Self::LowMargin => "low_margin",
+            Self::Unknown => "unknown",
+            Self::TooShort => "too_short",
+            Self::NoSpeech => "no_speech",
+        }
+    }
+}
+
+/// Full command decision, including the rejected candidates for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CommandDecision {
+    pub label: &'static str,
+    pub top1_label: &'static str,
+    pub top1: f32,
+    pub top2_label: &'static str,
+    pub top2: f32,
+    pub margin: f32,
+    pub verdict: CommandVerdict,
+}
+
+impl CommandDecision {
+    pub const fn rejected(verdict: CommandVerdict) -> Self {
+        Self {
+            label: "",
+            top1_label: "",
+            top1: 0.0,
+            top2_label: "",
+            top2: 0.0,
+            margin: 0.0,
+            verdict,
+        }
+    }
+
+    pub fn accepted(&self) -> Option<(&'static str, f32)> {
+        if self.verdict == CommandVerdict::Accepted {
+            Some((self.label, self.top1))
+        } else {
+            None
+        }
+    }
+}
+
+/// Gate that must pass before running the command network.
+#[allow(dead_code)]
+pub fn command_gate_verdict(speech_frames: usize, command_len: usize) -> Option<CommandVerdict> {
+    if speech_frames == 0 {
+        Some(CommandVerdict::NoSpeech)
+    } else if speech_frames < CMD_MIN_SPEECH_FRAMES || command_len < CMD_MIN_WINDOW_FRAMES {
+        Some(CommandVerdict::TooShort)
+    } else {
+        None
+    }
+}
+
+fn command_verdict(class: usize, best: f32, second: f32) -> CommandVerdict {
+    let unknown = kws_weights::COMMAND_LABELS.len() - 1;
+    if class == unknown {
+        CommandVerdict::Unknown
+    } else if best - second < COMMAND_MARGIN_THRESHOLD {
+        CommandVerdict::LowMargin
+    } else if best < COMMAND_DECISION_THRESHOLD {
+        CommandVerdict::LowConf
+    } else {
+        CommandVerdict::Accepted
+    }
+}
+
 /// Int8 command classifier over the captured `CMD_MAX_FRAMES × NUM_MELS` window.
 pub struct CommandClassifier;
 
 impl CommandClassifier {
-    pub fn classify(
+    pub fn classify_decision(
         frames: &[[i8; NUM_MELS]],
         valid_len: usize,
         scratch: &mut NetScratch,
-    ) -> Option<(&'static str, f32)> {
+    ) -> CommandDecision {
         if valid_len == 0 || frames.is_empty() {
-            return None;
+            return CommandDecision::rejected(CommandVerdict::NoSpeech);
         }
         let mut flat = [0i8; CMD_MAX_FRAMES * NUM_MELS];
         let take = valid_len.min(CMD_MAX_FRAMES).min(frames.len());
@@ -672,16 +761,39 @@ impl CommandClassifier {
                 best = class;
             }
         }
+        let second = if best == 0 { 1 } else { 0 };
+        let mut second_index = second;
+        for class in 0..classes {
+            if class != best && logits[class] > logits[second_index] {
+                second_index = class;
+            }
+        }
         let mut sum = 0.0f32;
         for logit in logits.iter().take(classes) {
             sum += libm::expf(logit - logits[best]);
         }
-        let confidence = 1.0 / sum;
-        let unknown = kws_weights::COMMAND_LABELS.len() - 1;
-        if best == unknown || confidence < COMMAND_DECISION_THRESHOLD {
-            return None;
+        let top1 = 1.0 / sum;
+        let top2 = libm::expf(logits[second_index] - logits[best]) / sum;
+        let margin = top1 - top2;
+        let labels = kws_weights::COMMAND_LABELS;
+        CommandDecision {
+            label: labels[best],
+            top1_label: labels[best],
+            top1,
+            top2_label: labels[second_index],
+            top2,
+            margin,
+            verdict: command_verdict(best, top1, top2),
         }
-        Some((kws_weights::COMMAND_LABELS[best], confidence))
+    }
+
+    #[allow(dead_code)]
+    pub fn classify(
+        frames: &[[i8; NUM_MELS]],
+        valid_len: usize,
+        scratch: &mut NetScratch,
+    ) -> Option<(&'static str, f32)> {
+        Self::classify_decision(frames, valid_len, scratch).accepted()
     }
 }
 
@@ -706,6 +818,7 @@ pub struct VoicePipeline<M: WakeModelTrait = WakeNetModel> {
     wake_buffer: WakeBuffer,
     command: [[i8; NUM_MELS]; CMD_MAX_FRAMES],
     command_len: usize,
+    speech_frames: usize,
     skip_frames: usize,
     speech_started: bool,
     silence_frames: usize,
@@ -741,6 +854,7 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
             wake_buffer: WakeBuffer::new(),
             command: [[0; NUM_MELS]; CMD_MAX_FRAMES],
             command_len: 0,
+            speech_frames: 0,
             skip_frames: 0,
             speech_started: false,
             silence_frames: 0,
@@ -814,14 +928,37 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
         self.speech_started
     }
 
+    /// Number of speech-positive frames inside the captured command window.
+    pub fn command_speech_frames(&self) -> usize {
+        self.speech_frames
+    }
+
     pub fn command_frames(&self) -> &[[i8; NUM_MELS]] {
         &self.command[..self.command_len]
     }
 
     /// Classify the captured command. Returns `None` for background/unknown
-    /// audio or when the softmax confidence is below the decision threshold.
+    /// audio, a weak class margin or a confidence below the decision threshold.
+    pub fn classify_command_detailed(&mut self) -> Option<(&'static str, f32, f32)> {
+        let decision = CommandClassifier::classify_decision(
+            &self.command,
+            self.command_len,
+            &mut self.net_scratch,
+        );
+        decision
+            .accepted()
+            .map(|(label, confidence)| (label, confidence, decision.margin))
+    }
+
+    /// Full decision including top-1/top-2 and rejection reason.
+    pub fn classify_command_decision(&mut self) -> CommandDecision {
+        CommandClassifier::classify_decision(&self.command, self.command_len, &mut self.net_scratch)
+    }
+
+    /// Backwards-compatible accepted-only wrapper.
     pub fn classify_command(&mut self) -> Option<(&'static str, f32)> {
-        CommandClassifier::classify(&self.command, self.command_len, &mut self.net_scratch)
+        self.classify_command_detailed()
+            .map(|(label, confidence, _margin)| (label, confidence))
     }
 
     /// Drop the captured command and return to wake-word listening.
@@ -829,6 +966,7 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
         self.state = VoicePipelineState::ListeningWakeWord;
         self.wake_buffer.clear();
         self.command_len = 0;
+        self.speech_frames = 0;
         self.skip_frames = 0;
         self.speech_started = false;
         self.silence_frames = 0;
@@ -842,6 +980,7 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
     fn begin_capture(&mut self) {
         self.state = VoicePipelineState::CapturingCommand;
         self.command_len = 0;
+        self.speech_frames = 0;
         self.skip_frames = CMD_WAKE_ACK_DELAY_FRAMES;
         self.speech_started = false;
         self.silence_frames = 0;
@@ -849,7 +988,10 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
     }
 
     fn consume(&mut self, frame: &FeatureFrame, events: &mut PipelineEvents) {
-        let threshold = self.energy_floor * 4.0 + 1.0e-4;
+        // One i16 LSB contributes ~2e-9 to the mean frame energy. The absolute
+        // term only prevents a zero threshold; 1e-4 would sit above quiet speech
+        // once the microphone shift is reduced to MIC_SHIFT=14.
+        let threshold = self.energy_floor * 4.0 + 1.0e-7;
         let speech = frame.energy > threshold;
         self.speech_active = speech;
         if !speech {
@@ -896,6 +1038,7 @@ impl<M: WakeModelTrait> VoicePipeline<M> {
                 }
                 if speech {
                     self.speech_started = true;
+                    self.speech_frames += 1;
                     self.silence_frames = 0;
                 } else if self.speech_started {
                     self.silence_frames += 1;
@@ -1041,6 +1184,37 @@ mod tests {
     }
 
     #[test]
+    fn command_gate_rejects_silence_and_short_windows() {
+        assert_eq!(
+            command_gate_verdict(0, CMD_MAX_FRAMES),
+            Some(CommandVerdict::NoSpeech)
+        );
+        assert_eq!(
+            command_gate_verdict(1, CMD_MAX_FRAMES),
+            Some(CommandVerdict::TooShort)
+        );
+        assert_eq!(
+            command_gate_verdict(CMD_MIN_SPEECH_FRAMES, CMD_MIN_WINDOW_FRAMES - 1),
+            Some(CommandVerdict::TooShort)
+        );
+        assert_eq!(
+            command_gate_verdict(CMD_MIN_SPEECH_FRAMES, CMD_MIN_WINDOW_FRAMES),
+            None
+        );
+    }
+
+    #[test]
+    fn command_margin_rejects_close_second_class() {
+        assert_eq!(command_verdict(0, 0.60, 0.50), CommandVerdict::LowMargin);
+        assert_eq!(command_verdict(0, 0.60, 0.05), CommandVerdict::LowConf);
+        assert_eq!(
+            command_verdict(kws_weights::COMMAND_LABELS.len() - 1, 0.99, 0.0),
+            CommandVerdict::Unknown
+        );
+        assert_eq!(command_verdict(0, 0.90, 0.40), CommandVerdict::Accepted);
+    }
+
+    #[test]
     fn command_classifier_rejects_empty_and_silent_windows() {
         let mut scratch = NetScratch::default();
         assert!(CommandClassifier::classify(&[], 0, &mut scratch).is_none());
@@ -1091,10 +1265,12 @@ mod tests {
         assert_eq!(pipeline.state(), VoicePipelineState::CommandReady);
         assert!(pipeline.command_len() > 0);
         assert!(pipeline.command_len() <= CMD_MAX_FRAMES);
+        assert!(pipeline.command_speech_frames() > 0);
 
         pipeline.reset_to_listening();
         assert_eq!(pipeline.state(), VoicePipelineState::ListeningWakeWord);
         assert_eq!(pipeline.command_len(), 0);
+        assert_eq!(pipeline.command_speech_frames(), 0);
     }
 
     #[test]
