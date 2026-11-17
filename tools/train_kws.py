@@ -736,8 +736,14 @@ def calibrate(net: CompactNet, samples: np.ndarray) -> dict[str, float]:
 
         hooks.append(conv.register_forward_pre_hook(pre_hook))
         hooks.append(conv.register_forward_hook(post_hook))
-    for start in range(0, min(len(samples), 400), 24):
-        net(torch.from_numpy(samples[start : start + 24].astype(np.float32) / 127.0).permute(0, 2, 1))
+    # Stride across the whole set so every class contributes to the ranges.
+    count = min(len(samples), 600)
+    if count == 0:
+        raise RuntimeError("calibration set is empty")
+    indices = np.linspace(0, len(samples) - 1, count).round().astype(np.int64)
+    for start in range(0, count, 24):
+        batch = samples[indices[start : start + 24]]
+        net(torch.from_numpy(batch.astype(np.float32) / 127.0).permute(0, 2, 1))
     for hook in hooks:
         hook.remove()
     # First layer input is the raw PCEN range. Every following layer consumes
