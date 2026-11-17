@@ -33,7 +33,7 @@ PCEN_ALPHA = 1.0
 PCEN_SCALE = 40.0
 PCEN_EPSILON = 1.0e-12
 
-DATASET_VERSION = 3
+DATASET_VERSION = 4
 WAKE_LEN = 49
 COMMAND_LEN = 110
 COMMAND_LABELS = [
@@ -352,14 +352,16 @@ HARD_NEGATIVES = [
 ]
 
 
-def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
-    x_list, y_list = [], []
+def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x_list, y_list, g_list = [], [], []
+    group = 0
     words = ["синоптик", "Синоптик!", "синоптик,", "эй синоптик"]
     voices = ["ru", "ru-cl", "ru-lv"]
     for voice in voices:
         for speed in [95, 115, 140, 165, 190]:
             for pitch in [25, 40, 55, 70]:
                 for word in words:
+                    group += 1
                     tmp = WORK_DIR / "wake" / f"wake_{len(x_list)}.wav"
                     if not espeak(word, tmp, speed, pitch, 170, voice):
                         continue
@@ -376,9 +378,11 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
                             window = pad_to(frames[window_start:], WAKE_LEN)
                             x_list.append(window)
                             y_list.append(1)
+                            g_list.append(group)
 
     # Real INMP441 recordings from the board: speaker-independent positive anchor.
     for path in sorted(LIVE_WAKE_DIR.glob("*.wav")):
+        group += 1
         try:
             samples = read_wav(path)
         except Exception:
@@ -397,12 +401,14 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
                 for _ in range(3):
                     x_list.append(window)
                     y_list.append(1)
+                    g_list.append(group)
 
     # Phonetically close phrases that must not wake the station.
     for word in ["синоптики", "синоптика", "синоптику", "прогноз", "погода", "температура"]:
         for voice in ["ru", "ru-cl", "ru-lv"]:
             for speed in [105, 140, 175]:
                 for pitch in [35, 65]:
+                    group += 1
                     tmp = WORK_DIR / "wake_neg" / f"neg_{len(x_list)}.wav"
                     if not espeak(word, tmp, speed, pitch, 165, voice):
                         continue
@@ -424,11 +430,13 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
                             start = rng.randint(0, frames.shape[0] - WAKE_LEN)
                             x_list.append(frames[start : start + WAKE_LEN])
                             y_list.append(0)
+                            g_list.append(group)
 
     # Negatives: random windows from real speech and from noise/silence.
     speech_files = sorted(AUDIO_DIR.glob("voice_*/*.wav"))
     rng.shuffle(speech_files)
     for path in speech_files[:800]:
+        group += 1
         try:
             samples = read_wav(path)
         except Exception:
@@ -450,8 +458,10 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
             start = rng.randint(0, frames.shape[0] - WAKE_LEN)
             x_list.append(frames[start : start + WAKE_LEN])
             y_list.append(0)
+            g_list.append(group)
 
     for path in sorted((WORK_DIR / "commands").glob("*.wav")):
+        group += 1
         try:
             samples = trim(read_wav(path))
         except Exception:
@@ -472,11 +482,13 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
             start = rng.randint(0, frames.shape[0] - WAKE_LEN)
             x_list.append(frames[start : start + WAKE_LEN])
             y_list.append(0)
+            g_list.append(group)
 
     for phrase_index, text in enumerate(HARD_NEGATIVES):
         for voice in ["ru", "ru-cl", "ru-lv"]:
             for speed in [105, 150, 195]:
                 for pitch in [35, 60]:
+                    group += 1
                     tmp = WORK_DIR / "wake_negatives" / f"neg_{phrase_index}_{len(x_list)}.wav"
                     if not espeak(text, tmp, speed, pitch, 175, voice):
                         continue
@@ -494,8 +506,10 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
                                 start = rng.randint(0, frames.shape[0] - WAKE_LEN)
                                 x_list.append(frames[start : start + WAKE_LEN])
                             y_list.append(0)
+                            g_list.append(group)
 
     for path in sorted(LIVE_NOISE_DIR.glob("*.wav")):
+        group += 1
         try:
             samples = read_wav(path)
         except Exception:
@@ -505,13 +519,16 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
             if frames.shape[0] > 0:
                 x_list.append(pad_to(frames, WAKE_LEN))
                 y_list.append(0)
+                g_list.append(group)
             continue
         for _ in range(32):
             start = rng.randint(0, frames.shape[0] - WAKE_LEN)
             x_list.append(frames[start : start + WAKE_LEN])
             y_list.append(0)
+            g_list.append(group)
 
     for index in range(900):
+        group += 1
         seconds = rng.uniform(0.8, 2.5)
         level = 0.0 if index % 3 == 0 else rng.uniform(0.0005, 0.025)
         frames = features(silence(rng, seconds, level))
@@ -521,16 +538,23 @@ def build_wake_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
             start = rng.randint(0, frames.shape[0] - WAKE_LEN)
             x_list.append(frames[start : start + WAKE_LEN])
         y_list.append(0)
+        g_list.append(group)
 
-    return np.stack(x_list).astype(np.int8), np.array(y_list, dtype=np.int64)
+    return (
+        np.stack(x_list).astype(np.int8),
+        np.array(y_list, dtype=np.int64),
+        np.array(g_list, dtype=np.int64),
+    )
 
 
-def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
-    x_list, y_list = [], []
+def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x_list, y_list, g_list = [], [], []
+    group = 0
     for label_index, text in enumerate(COMMAND_LABELS):
         for voice in ["ru", "ru-cl", "ru-lv"]:
             for speed in [95, 115, 135, 155, 175]:
                 for pitch in [30, 50, 70]:
+                    group += 1
                     tmp = WORK_DIR / "commands" / f"cmd_{label_index}_{len(x_list)}.wav"
                     if not espeak(text, tmp, speed, pitch, 175, voice):
                         continue
@@ -548,10 +572,12 @@ def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
                             window = pad_to(frames[window_start:], COMMAND_LEN)
                             x_list.append(window)
                             y_list.append(label_index)
+                            g_list.append(group)
 
     speech_files = sorted(AUDIO_DIR.glob("voice_*/*.wav"))
     rng.shuffle(speech_files)
     for path in speech_files[:400]:
+        group += 1
         try:
             samples = trim(read_wav(path))
         except Exception:
@@ -575,8 +601,10 @@ def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
             else:
                 x_list.append(pad_to(frames, COMMAND_LEN, rng.randint(0, COMMAND_LEN - frames.shape[0])))
             y_list.append(UNKNOWN_INDEX)
+            g_list.append(group)
 
     for index in range(420):
+        group += 1
         seconds = rng.uniform(1.0, 3.0)
         level = 0.0 if index % 3 == 0 else rng.uniform(0.0005, 0.03)
         frames = features(silence(rng, seconds, level))
@@ -586,8 +614,13 @@ def build_command_set(rng: random.Random) -> tuple[np.ndarray, np.ndarray]:
         else:
             x_list.append(pad_to(frames, COMMAND_LEN))
         y_list.append(UNKNOWN_INDEX)
+        g_list.append(group)
 
-    return np.stack(x_list).astype(np.int8), np.array(y_list, dtype=np.int64)
+    return (
+        np.stack(x_list).astype(np.int8),
+        np.array(y_list, dtype=np.int64),
+        np.array(g_list, dtype=np.int64),
+    )
 
 
 class CompactNet(nn.Module):
@@ -611,20 +644,35 @@ class CompactNet(nn.Module):
 
 
 def train_net(
-    x: np.ndarray, y: np.ndarray, channels: list[int], classes: int, epochs: int, seed: int
+    x: np.ndarray,
+    y: np.ndarray,
+    groups: np.ndarray,
+    channels: list[int],
+    classes: int,
+    epochs: int,
+    seed: int,
 ) -> CompactNet:
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    order = rng.permutation(len(x))
-    x, y = x[order], y[order]
-    split = max(1, int(len(x) * 0.85))
-    train_x = torch.from_numpy(x[:split].astype(np.float32) / 127.0)
-    train_y = torch.from_numpy(y[:split])
-    val_x = torch.from_numpy(x[split:].astype(np.float32) / 127.0)
-    val_y = torch.from_numpy(y[split:])
+
+    # Split by source utterance, not by individual augmented window: windows
+    # generated from the same recording must not appear in both train and val.
+    unique_groups = np.unique(groups)
+    rng.shuffle(unique_groups)
+    val_group_count = max(1, int(len(unique_groups) * 0.15))
+    val_groups = np.isin(groups, unique_groups[:val_group_count])
+    train_indices = np.flatnonzero(~val_groups)
+    val_indices = np.flatnonzero(val_groups)
+    rng.shuffle(train_indices)
+    rng.shuffle(val_indices)
+
+    train_x = torch.from_numpy(x[train_indices].astype(np.float32) / 127.0)
+    train_y = torch.from_numpy(y[train_indices])
+    val_x = torch.from_numpy(x[val_indices].astype(np.float32) / 127.0)
+    val_y = torch.from_numpy(y[val_indices])
 
     net = CompactNet(channels, classes)
-    counts = np.bincount(y[:split], minlength=classes).astype(np.float32)
+    counts = np.bincount(y[train_indices], minlength=classes).astype(np.float32)
     weights = torch.tensor((counts.sum() / (counts + 1e-6)) ** 0.5, dtype=torch.float32)
     criterion = nn.CrossEntropyLoss(weight=weights / weights.mean())
     optimizer = torch.optim.AdamW(net.parameters(), lr=2e-3, weight_decay=1e-4)
@@ -813,31 +861,54 @@ def main() -> None:
             and int(command_data.get("version", -1)) == DATASET_VERSION
             and int(wake_data.get("seed", -1)) == args.seed
             and int(command_data.get("seed", -1)) == args.seed
+            and "groups" in wake_data
+            and "groups" in command_data
         )
     if reuse:
         wake_x, wake_y = wake_data["x"], wake_data["y"]
+        wake_groups = wake_data["groups"]
         command_x, command_y = command_data["x"], command_data["y"]
+        command_groups = command_data["groups"]
     else:
+        if wake_cache.exists() or command_cache.exists():
+            try:
+                wake_data.close()
+                command_data.close()
+            except NameError:
+                pass
         print("building command dataset ...")
-        command_x, command_y = build_command_set(rng)
+        command_x, command_y, command_groups = build_command_set(rng)
         np.savez_compressed(
-            command_cache, x=command_x, y=command_y, version=DATASET_VERSION, seed=args.seed
+            command_cache,
+            x=command_x,
+            y=command_y,
+            groups=command_groups,
+            version=DATASET_VERSION,
+            seed=args.seed,
         )
         print("building wake-word dataset ...")
-        wake_x, wake_y = build_wake_set(rng)
+        wake_x, wake_y, wake_groups = build_wake_set(rng)
         np.savez_compressed(
-            wake_cache, x=wake_x, y=wake_y, version=DATASET_VERSION, seed=args.seed
+            wake_cache,
+            x=wake_x,
+            y=wake_y,
+            groups=wake_groups,
+            version=DATASET_VERSION,
+            seed=args.seed,
         )
 
     print(f"wake samples: {wake_x.shape}, positives: {int(wake_y.sum())}")
     print(f"command samples: {command_x.shape}, classes: {len(COMMAND_LABELS) + 1}")
 
     print("training WakeNet ...")
-    wake_net = train_net(wake_x, wake_y, [40, 16, 24, 32, 32], 2, args.epochs, args.seed)
+    wake_net = train_net(
+        wake_x, wake_y, wake_groups, [40, 16, 24, 32, 32], 2, args.epochs, args.seed
+    )
     print("training CommandNet ...")
     command_net = train_net(
         command_x,
         command_y,
+        command_groups,
         [40, 28, 40, 56, 64],
         len(COMMAND_LABELS) + 1,
         args.epochs,
