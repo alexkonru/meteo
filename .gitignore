@@ -3,6 +3,7 @@ target/
 **/target/
 **/*.rs.bk
 *.pdb
+*.lock
 
 # Артефакты сборки ESP32-S3
 .embuild/
@@ -17,7 +18,7 @@ cache/
 
 # Сгенерированные WAV-файлы (~196 МБ, воспроизводятся скриптом audio/main.py)
 # Календарь праздников (holidays_calendar.json, holidays_map.json) остаётся в Git
-sdcard_voices/**/*.wav
+sdcard_voices/
 
 # Python и артефакты обучения KWS-моделей (tools/)
 __pycache__/
