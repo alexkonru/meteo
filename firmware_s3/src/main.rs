@@ -3,9 +3,10 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -41,18 +42,15 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-static mut UART_TX: Option<UartTx<'static, Blocking>> = None;
-
 static CORE1_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 static CORE1_STACK: StaticCell<CoreStack<{ 32 * 1024 }>> = StaticCell::new();
 
 static LAST_AHT_TEMP: BlockingMutex<EspRawMutex, Cell<f32>> = BlockingMutex::new(Cell::new(0.0));
 static LAST_BMP_TEMP: BlockingMutex<EspRawMutex, Cell<f32>> = BlockingMutex::new(Cell::new(0.0));
 
-#[allow(clippy::deref_addrof)]
 fn uart_write_bytes(data: &[u8]) {
-    UART_LOCK.lock(|_| unsafe {
-        if let Some(tx) = &mut *(&raw mut UART_TX) {
+    UART.lock(|uart| {
+        if let Some(tx) = uart.borrow_mut().as_mut() {
             let mut rest = data;
             while !rest.is_empty() {
                 match tx.write(rest) {
@@ -64,42 +62,57 @@ fn uart_write_bytes(data: &[u8]) {
     });
 }
 
-#[allow(clippy::deref_addrof)]
 fn uart_println(args: fmt::Arguments) {
     if MIC_MODE.load(Ordering::Relaxed) == MIC_MODE_PCM_DUMP {
         return;
     }
-    UART_LOCK.lock(|_| unsafe {
-        if let Some(tx) = &mut *(&raw mut UART_TX) {
+    UART.lock(|uart| {
+        if let Some(tx) = uart.borrow_mut().as_mut() {
             let _ = tx.write_fmt(args);
             let _ = tx.write_str("\n");
         }
     });
 }
 
+fn mic_error_log(args: fmt::Arguments) {
+    let now = Instant::now().as_millis() as u32;
+    let last = MIC_LAST_ERROR_LOG_MS.load(Ordering::Relaxed);
+    if now.wrapping_sub(last) >= 1_000 {
+        MIC_LAST_ERROR_LOG_MS.store(now, Ordering::Relaxed);
+        uart_println(args);
+    }
+}
+
 /// Serial console command handler: `r` — recognition, `p` — PCM dump,
 /// `l` — verbose logs. Polled outside the audio hot path.
 #[embassy_executor::task]
 async fn mode_task(mut rx: UartRx<'static, Blocking>) {
-    let mut buffer = [0u8; 16];
+    let mut buffer = [0u8; 1];
     loop {
         if rx.read_ready() {
-            let count = rx.read(&mut buffer).unwrap_or_default();
-            for byte in &buffer[..count] {
-                let mode = match byte {
+            if let Ok(1) = rx.read(&mut buffer) {
+                let mode = match buffer[0] {
                     b'r' | b'R' => MIC_MODE_RECOGNITION,
                     b'p' | b'P' => MIC_MODE_PCM_DUMP,
                     b'l' | b'L' => MIC_MODE_LOG_VERBOSE,
-                    _ => continue,
+                    _ => {
+                        Timer::after(EmbassyDuration::from_millis(20)).await;
+                        continue;
+                    }
                 };
                 MIC_MODE.store(mode, Ordering::Relaxed);
                 if mode == MIC_MODE_PCM_DUMP {
                     PCM_SEQ.store(0, Ordering::Relaxed);
                 }
-                uart_println(format_args!("mic: mode={}", mode));
+                let confirmation: &[u8] = match mode {
+                    MIC_MODE_RECOGNITION => b"mic: mode=0\n",
+                    MIC_MODE_PCM_DUMP => b"mic: mode=1\n",
+                    _ => b"mic: mode=2\n",
+                };
+                uart_write_bytes(confirmation);
             }
         }
-        Timer::after(EmbassyDuration::from_millis(50)).await;
+        Timer::after(EmbassyDuration::from_millis(20)).await;
     }
 }
 
@@ -114,7 +127,7 @@ async fn mic_task(
     mut mic_rx: I2sRx<'static, Blocking>,
     rx_buffer: &'static mut [u8; MIC_RX_BYTES],
 ) {
-    let mut pipeline = kws::VoicePipeline::new(MIC_GAIN_DB);
+    let mut pipeline = Box::new(kws::VoicePipeline::new(MIC_GAIN_DB));
     pipeline.set_wake_stride(3);
     let mut pop_buffer = alloc::vec![0u8; MIC_RX_BYTES];
     let mut pending = alloc::vec![0u8; MIC_RX_BYTES + 8];
@@ -130,7 +143,8 @@ async fn mic_task(
         let mut transfer = match mic_rx.read_dma_circular(&mut *rx_buffer) {
             Ok(transfer) => transfer,
             Err(error) => {
-                uart_println(format_args!("mic: dma start error: {:?}", error));
+                MIC_DMA_ERR.fetch_add(1, Ordering::Relaxed);
+                mic_error_log(format_args!("mic: dma start error: {:?}", error));
                 Timer::after(EmbassyDuration::from_millis(100)).await;
                 continue;
             }
@@ -144,15 +158,24 @@ async fn mic_task(
                 }
                 Ok(available) => available,
                 Err(error) => {
-                    uart_println(format_args!("mic: dma available error: {:?}", error));
+                    MIC_DMA_ERR.fetch_add(1, Ordering::Relaxed);
+                    mic_error_log(format_args!("mic: dma available error: {:?}", error));
                     break;
                 }
             };
+            if available + 1_024 >= MIC_RX_BYTES {
+                MIC_DMA_NEAR_FULL.fetch_add(1, Ordering::Relaxed);
+                mic_error_log(format_args!(
+                    "mic: dma near full available={} / {}",
+                    available, MIC_RX_BYTES
+                ));
+            }
             let want = available.min(MIC_RX_BYTES);
             let count = match transfer.pop(&mut pop_buffer[..want]) {
                 Ok(count) => count,
                 Err(error) => {
-                    uart_println(format_args!("mic: dma pop error: {:?}", error));
+                    MIC_DMA_ERR.fetch_add(1, Ordering::Relaxed);
+                    mic_error_log(format_args!("mic: dma pop error: {:?}", error));
                     break;
                 }
             };
@@ -285,6 +308,8 @@ const MIC_DC_ALPHA: f32 = 0.001;
 const MIC_MODE_RECOGNITION: u8 = 0;
 const MIC_MODE_PCM_DUMP: u8 = 1;
 const MIC_MODE_LOG_VERBOSE: u8 = 2;
+/// Dual-core is kept compile-checked; Core0 is the safe default.
+const MIC_ON_CORE1: bool = false;
 const UART_BAUD: u32 = 921_600;
 
 const AHT20_ADDR: u8 = 0x38;
@@ -302,12 +327,16 @@ static VOICE_MAX_SCORE_BITS: AtomicU32 = AtomicU32::new(0);
 static VOICE_VAD: AtomicBool = AtomicBool::new(false);
 static MIC_RMS_BITS: AtomicU32 = AtomicU32::new(0);
 static MIC_POPS: AtomicU32 = AtomicU32::new(0);
+static MIC_DMA_NEAR_FULL: AtomicU32 = AtomicU32::new(0);
+static MIC_DMA_ERR: AtomicU32 = AtomicU32::new(0);
+static MIC_LAST_ERROR_LOG_MS: AtomicU32 = AtomicU32::new(0);
 static PCM_SEQ: AtomicU32 = AtomicU32::new(0);
 static MIC_MODE: AtomicU8 = AtomicU8::new(MIC_MODE_RECOGNITION);
 static VOICE_PROC_US_SUM: AtomicU32 = AtomicU32::new(0);
 static VOICE_PROC_US_MAX: AtomicU32 = AtomicU32::new(0);
 static VOICE_BLOCK_GAP_US_MAX: AtomicU32 = AtomicU32::new(0);
-static UART_LOCK: BlockingMutex<EspRawMutex, Cell<()>> = BlockingMutex::new(Cell::new(()));
+static UART: BlockingMutex<EspRawMutex, RefCell<Option<UartTx<'static, Blocking>>>> =
+    BlockingMutex::new(RefCell::new(None));
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -873,9 +902,7 @@ async fn main(spawner: Spawner) -> ! {
     .with_rx(peripherals.GPIO3)
     .with_tx(peripherals.GPIO1);
     let (uart_rx, uart_tx) = uart.split();
-    unsafe {
-        UART_TX = Some(uart_tx);
-    }
+    UART.lock(|slot| *slot.borrow_mut() = Some(uart_tx));
 
     uart_println(format_args!("meteo_firmware_s3: start"));
 
@@ -899,17 +926,31 @@ async fn main(spawner: Spawner) -> ! {
         .with_ws(peripherals.GPIO42)
         .with_din(peripherals.GPIO2)
         .build(mic_descriptors);
-    esp_rtos::start_second_core(
-        peripherals.CPU_CTRL,
-        software_interrupt.software_interrupt1,
-        CORE1_STACK.init(CoreStack::new()),
-        move || {
-            let executor = CORE1_EXECUTOR.init(Executor::new());
-            executor.run(|spawner| {
-                spawner.spawn(mic_task(mic_rx, mic_buffer).unwrap());
-            });
-        },
-    );
+    if MIC_ON_CORE1 {
+        esp_rtos::start_second_core(
+            peripherals.CPU_CTRL,
+            software_interrupt.software_interrupt1,
+            CORE1_STACK.init(CoreStack::new()),
+            move || {
+                let executor = CORE1_EXECUTOR.init(Executor::new());
+                executor.run(|spawner| match mic_task(mic_rx, mic_buffer) {
+                    Ok(token) => spawner.spawn(token),
+                    Err(error) => uart_println(format_args!(
+                        "mic: SPAWN FAILED — task arena too small (heap 100 KiB): {:?}",
+                        error
+                    )),
+                });
+            },
+        );
+    } else {
+        match mic_task(mic_rx, mic_buffer) {
+            Ok(token) => spawner.spawn(token),
+            Err(error) => uart_println(format_args!(
+                "mic: SPAWN FAILED — task arena too small (heap 100 KiB): {:?}",
+                error
+            )),
+        }
+    }
 
     let mut sda = Flex::new(peripherals.GPIO4);
     let mut scl = Flex::new(peripherals.GPIO5);
@@ -1147,42 +1188,59 @@ async fn main(spawner: Spawner) -> ! {
                 ),
             };
 
-            let outdoor_temp = last_outdoor.unwrap_or(0.0);
-            uart_println(format_args!(
-                "outdoor={:.1} C indoor={:.1} C humidity={:.1}% pressure={:.1} hPa",
-                outdoor_temp, indoor_temp, indoor_humidity, pressure_hpa
-            ));
+            match last_outdoor {
+                Some(outdoor_temp) => uart_println(format_args!(
+                    "outdoor={:.1} C indoor={:.1} C humidity={:.1}% pressure={:.1} hPa",
+                    outdoor_temp, indoor_temp, indoor_humidity, pressure_hpa
+                )),
+                None => uart_println(format_args!(
+                    "outdoor=— C indoor={:.1} C humidity={:.1}% pressure={:.1} hPa",
+                    indoor_temp, indoor_humidity, pressure_hpa
+                )),
+            }
 
             let valid = last_indoor_temp.is_some_and(|t| (-40.0..=85.0).contains(&t))
                 && last_indoor_hum.is_some_and(|h| (1.0..=100.0).contains(&h))
                 && last_pressure.is_some_and(|p| (850.0..=1100.0).contains(&p));
             if valid {
                 let mut payload = String::new();
-                let _ = write!(
-                    payload,
-                    r#"SENSOR_JSON:{{"outdoor":{{"temperature_c":{:.1}}},"indoor":{{"temperature_c":{:.1},"relative_humidity_pct":{:.1},"pressure_hpa":{:.1}}}}}"#,
-                    outdoor_temp,
-                    last_indoor_temp.unwrap_or(0.0),
-                    last_indoor_hum.unwrap_or(0.0),
-                    last_pressure.unwrap_or(0.0)
-                );
+                if let Some(outdoor_temp) = last_outdoor {
+                    let _ = write!(
+                        payload,
+                        r#"SENSOR_JSON:{{"outdoor":{{"temperature_c":{:.1}}},"indoor":{{"temperature_c":{:.1},"relative_humidity_pct":{:.1},"pressure_hpa":{:.1}}}}}"#,
+                        outdoor_temp,
+                        last_indoor_temp.unwrap_or(0.0),
+                        last_indoor_hum.unwrap_or(0.0),
+                        last_pressure.unwrap_or(0.0)
+                    );
+                } else {
+                    let _ = write!(
+                        payload,
+                        r#"SENSOR_JSON:{{"outdoor":null,"indoor":{{"temperature_c":{:.1},"relative_humidity_pct":{:.1},"pressure_hpa":{:.1}}}}}"#,
+                        last_indoor_temp.unwrap_or(0.0),
+                        last_indoor_hum.unwrap_or(0.0),
+                        last_pressure.unwrap_or(0.0)
+                    );
+                }
                 uart_println(format_args!("{}", payload));
                 let _ = SENSOR_CHANNEL.try_send(payload);
-
-                let blocks = VOICE_BLOCKS.swap(0, Ordering::Relaxed);
-                let process_sum = VOICE_PROC_US_SUM.swap(0, Ordering::Relaxed);
-                let process_max = VOICE_PROC_US_MAX.swap(0, Ordering::Relaxed);
-                let gap_max = VOICE_BLOCK_GAP_US_MAX.swap(0, Ordering::Relaxed);
-                let max_score = f32::from_bits(VOICE_MAX_SCORE_BITS.swap(0, Ordering::Relaxed));
-                let vad = VOICE_VAD.load(Ordering::Relaxed);
-                let rms = f32::from_bits(MIC_RMS_BITS.load(Ordering::Relaxed));
-                let pops = MIC_POPS.swap(0, Ordering::Relaxed);
-                let process_avg = process_sum.checked_div(blocks).unwrap_or(0);
-                uart_println(format_args!(
-                    "mic: blocks={} avg_us={} max_us={} gap_max_us={} pops={} rms={:.0} max_score={:.2} vad={}",
-                    blocks, process_avg, process_max, gap_max, pops, rms, max_score, vad
-                ));
             }
+
+            let blocks = VOICE_BLOCKS.swap(0, Ordering::Relaxed);
+            let process_sum = VOICE_PROC_US_SUM.swap(0, Ordering::Relaxed);
+            let process_max = VOICE_PROC_US_MAX.swap(0, Ordering::Relaxed);
+            let gap_max = VOICE_BLOCK_GAP_US_MAX.swap(0, Ordering::Relaxed);
+            let max_score = f32::from_bits(VOICE_MAX_SCORE_BITS.swap(0, Ordering::Relaxed));
+            let vad = VOICE_VAD.load(Ordering::Relaxed);
+            let rms = f32::from_bits(MIC_RMS_BITS.load(Ordering::Relaxed));
+            let pops = MIC_POPS.swap(0, Ordering::Relaxed);
+            let near_full = MIC_DMA_NEAR_FULL.swap(0, Ordering::Relaxed);
+            let dma_err = MIC_DMA_ERR.swap(0, Ordering::Relaxed);
+            let process_avg = process_sum.checked_div(blocks).unwrap_or(0);
+            uart_println(format_args!(
+                "mic: blocks={} avg_us={} max_us={} gap_max_us={} pops={} near_full={} dma_err={} rms={:.0} max_score={:.2} vad={}",
+                blocks, process_avg, process_max, gap_max, pops, near_full, dma_err, rms, max_score, vad
+            ));
         }
 
         // DS18B20, фаза А: запуск фонового преобразования (~2 мс).
