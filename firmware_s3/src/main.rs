@@ -412,6 +412,8 @@ static MIC_DMA_NEAR_FULL: AtomicU32 = AtomicU32::new(0);
 static MIC_DMA_ERR: AtomicU32 = AtomicU32::new(0);
 static MIC_LAST_ERROR_LOG_MS: AtomicU32 = AtomicU32::new(0);
 static MIC_LAST_WAKE_LOG_MS: AtomicU32 = AtomicU32::new(0);
+static ONEWIRE_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+static ONEWIRE_FAILURES: AtomicU32 = AtomicU32::new(0);
 static PCM_SEQ: AtomicU32 = AtomicU32::new(0);
 static MIC_MODE: AtomicU8 = AtomicU8::new(MIC_MODE_RECOGNITION);
 static VOICE_PROC_US_SUM: AtomicU32 = AtomicU32::new(0);
@@ -420,6 +422,9 @@ static VOICE_CLASSIFY_US_MAX: AtomicU32 = AtomicU32::new(0);
 static VOICE_BLOCK_GAP_US_MAX: AtomicU32 = AtomicU32::new(0);
 const CMD_MIN_SPEECH_FRAMES: usize = kws::CMD_MIN_SPEECH_FRAMES;
 const CMD_MIN_WINDOW_FRAMES: usize = kws::CMD_MIN_WINDOW_FRAMES;
+/// `esp-sync 0.2.1` enables `multi_core` for ESP32-S3; its `RawMutex`
+/// disables interrupts on the current core and tracks the core id atomically,
+/// so this UART mutex is safe if `MIC_ON_CORE1` is ever re-enabled.
 static UART: BlockingMutex<EspRawMutex, RefCell<Option<UartTx<'static, Blocking>>>> =
     BlockingMutex::new(RefCell::new(None));
 
@@ -454,6 +459,10 @@ fn onewire_reset(wire: &mut Flex, delay: &mut Delay) -> bool {
     let presence = wire.is_low();
     ow_delay_us(delay, 410);
 
+    ONEWIRE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    if !presence {
+        ONEWIRE_FAILURES.fetch_add(1, Ordering::Relaxed);
+    }
     uart_println(format_args!("1wire: idle={} presence={}", idle, presence));
     presence
 }
@@ -512,6 +521,17 @@ fn crc8_dallas(data: &[u8]) -> u8 {
         }
     }
     crc
+}
+
+fn onewire_failure_pct() -> (u32, u32, f32) {
+    let total = ONEWIRE_ATTEMPTS.load(Ordering::Relaxed);
+    let failures = ONEWIRE_FAILURES.load(Ordering::Relaxed);
+    let pct = if total > 0 {
+        failures as f32 * 100.0 / total as f32
+    } else {
+        0.0
+    };
+    (failures, total, pct)
 }
 
 fn ds18b20_start_conversion(wire: &mut Flex<'_>, delay: &mut Delay) -> Result<(), &'static str> {
@@ -1356,7 +1376,13 @@ async fn main(spawner: Spawner) -> ! {
         if ds_conversion_started.is_none() && now >= ds_next_conversion {
             match ds18b20_start_conversion(&mut wire, &mut delay) {
                 Ok(()) => ds_conversion_started = Some(Instant::now()),
-                Err(error) => uart_println(format_args!("ds18b20 start error: {:?}", error)),
+                Err(error) => {
+                    let (failures, total, pct) = onewire_failure_pct();
+                    uart_println(format_args!(
+                        "ds18b20 start error: {:?} (1wire fails={}/{} {:.2}%)",
+                        error, failures, total, pct
+                    ));
+                }
             }
             ds_next_conversion = now + EmbassyDuration::from_secs(2);
         }
@@ -1373,7 +1399,13 @@ async fn main(spawner: Spawner) -> ! {
                 match result {
                     Ok(temp) if temp != 85.0 => last_outdoor = Some(temp),
                     Ok(_) => {}
-                    Err(error) => uart_println(format_args!("ds18b20 error: {:?}", error)),
+                    Err(error) => {
+                        let (failures, total, pct) = onewire_failure_pct();
+                        uart_println(format_args!(
+                            "ds18b20 error: {:?} (1wire fails={}/{} {:.2}%)",
+                            error, failures, total, pct
+                        ));
+                    }
                 }
                 ds_conversion_started = None;
             }
