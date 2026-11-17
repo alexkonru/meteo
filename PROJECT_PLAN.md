@@ -157,11 +157,18 @@ meteo/
 │   ├── src/main.rs             # HTTP-сервер, приём датчиков по Serial и UDP :4210, UI 480×320
 │   └── tests/report_contract.rs
 ├── audio/
-│   ├── main.py                 # генератор WAV (Silero TTS)
+│   ├── main.py                 # генератор WAV (Silero TTS); пути от корня репозитория
 │   ├── phrases_manifest.json   # 86 групп, 351 базовая фраза
-│   ├── holidays_full.txt
-│   ├── holidays_significant.txt
-│   └── sdcard_voices/          # 4 голосовых профиля по 651 WAV (2604 файла)
+│   └── праздники 2026.txt      # исходный список праздников
+├── sdcard_voices/              # канонический аудиобанк: 4 голосовых профиля
+│   ├── voice_1_eugene/         # по 651 WAV (всего 2604 файла)
+│   ├── voice_2_eugene_warm/
+│   ├── voice_3_kseniya/
+│   ├── voice_4_xenia_soft/
+│   ├── holidays_calendar.json
+│   └── holidays_map.json
+├── holidays_full.txt           # списки, генерируются audio/main.py
+├── holidays_significant.txt
 └── PROJECT_PLAN.md             # этот документ
 ```
 
