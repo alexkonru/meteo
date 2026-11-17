@@ -367,7 +367,7 @@ pub trait WakeModelTrait {
     fn reset(&mut self) {}
 }
 
-const MAX_ACTIVATIONS: usize = CMD_MAX_FRAMES * 64;
+const MAX_ACTIVATIONS: usize = CMD_MAX_FRAMES * 28;
 
 /// Reusable int8 activation buffers shared by every network evaluation.
 pub struct NetScratch {
@@ -448,6 +448,7 @@ fn conv1d_relu(
     out: &mut [i8],
 ) -> usize {
     let out_len = conv_out_len(in_len, kernel, stride);
+    debug_assert!(out.len() >= out_len * out_channels);
     let padding = kernel / 2;
     let requantize = in_scale * weight_scale / out_scale;
     for time in 0..out_len {
