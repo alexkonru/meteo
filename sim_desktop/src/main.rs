@@ -920,7 +920,8 @@ fn handle_request(
                 )
             };
             save_station_config(&cfg_for_save, &sc_for_save)?;
-            // Если изменились координаты, перекачаем прогноз для нового места.
+            // Новый прогноз качается в фоновом воркере; POST отвечает сразу,
+            // а результат применяется на ближайшем GET /api/state.
             if (old_lat - sc_for_save.latitude).abs() > 1e-6
                 || (old_lon - sc_for_save.longitude).abs() > 1e-6
             {
@@ -930,55 +931,25 @@ fn handle_request(
                     altitude_m: sc_for_save.altitude_m,
                     ..cfg_for_save.clone()
                 };
-                let prev_forecast = {
+                let prev_hourly = {
                     let st_ref = state.borrow();
-                    st_ref.forecast.borrow().clone()
+                    st_ref
+                        .forecast
+                        .borrow()
+                        .as_ref()
+                        .map(|f| f.hourly.clone())
+                        .unwrap_or_default()
                 };
-                let prev_hourly = prev_forecast.as_ref().map(|f| f.hourly.as_slice());
-                match fetch_forecast(&forecast_config, prev_hourly) {
-                    Ok(fetched) => {
-                        let _ = save_forecast(&cfg_for_save.cache_path, &fetched);
-                        let fresh =
-                            fetched.freshness(Utc::now(), Duration::hours(FORECAST_MAX_AGE_HOURS));
-                        let mut st_mut = state.borrow_mut();
-                        *st_mut.forecast.borrow_mut() = Some(fetched);
-                        st_mut.last_api_ok = true;
-                        st_mut.connected = true;
-                        st_mut.freshness = fresh;
-                        st_mut.last_network_check = Some(Utc::now());
-                        // Обновляем сенсоры под новый прогноз только если
-                        // serial-поток ещё не дал реальных показаний.
-                        let forecast_data = (*st_mut.forecast.borrow()).clone();
-                        let mut live = lock_live(&st_mut.live);
-                        if !live.serial_active
-                            && let Ok(sens) =
-                                load_sensors(&st_mut.config, Utc::now(), forecast_data.as_ref())
-                        {
-                            live.outdoor = sens.outdoor;
-                            live.indoor = sens.indoor;
-                        }
-                        rebuild_history(&mut live, st_mut.forecast.borrow().as_ref(), Utc::now());
-                        let updated = build_ui_state(
-                            &st_mut.station_config.borrow(),
-                            &live.history,
-                            Utc::now(),
-                            st_mut.connected,
-                            &live.outdoor,
-                            &live.indoor,
-                            st_mut.forecast.borrow().as_ref(),
-                            st_mut.freshness,
-                            &st_mut.holidays,
-                            port,
-                            &st_mut.local_ip,
-                        );
-                        *st_mut.ui_state.borrow_mut() = updated;
-                    }
-                    Err(_) => {
-                        let mut st_mut = state.borrow_mut();
-                        st_mut.last_api_ok = false;
-                        st_mut.connected = check_internet_reachable();
-                    }
-                }
+                let st_ref = state.borrow();
+                *st_ref
+                    .weather
+                    .request
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(WeatherRequest {
+                    config: forecast_config,
+                    prev_hourly,
+                    need_forecast: true,
+                });
             }
             let json = {
                 let st_ref = state.borrow();
@@ -4651,6 +4622,7 @@ mod tests {
 
     #[test]
     fn voice_event_parser_detects_commands() {
+        assert_eq!(parse_voice_event("not json"), None);
         assert_eq!(
             parse_voice_event(r#"{"event":"command","query":"громче","confidence":0.9}"#),
             Some(VoiceEventKind::Command)
