@@ -57,6 +57,7 @@ def main() -> int:
     parser.add_argument("--count", type=int, default=50)
     parser.add_argument("--seconds", type=float, default=2.0)
     parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--prefix", default=None, help="filename prefix, e.g. cmd_01")
     parser.add_argument("--noise", action="store_true", help="record long background takes")
     parser.add_argument("--play", action="store_true", help="play every take")
     parser.add_argument(
@@ -69,7 +70,7 @@ def main() -> int:
     args = parser.parse_args()
 
     output_dir = args.out_dir or (DEFAULT_NOISE_DIR if args.noise else DEFAULT_POSITIVE_DIR)
-    prefix = "noise" if args.noise else "wake"
+    prefix = args.prefix or ("noise" if args.noise else "wake")
     seconds = args.seconds * 6 if args.noise and args.seconds == 2.0 else args.seconds
     output_dir.mkdir(parents=True, exist_ok=True)
 
