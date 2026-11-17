@@ -6,8 +6,10 @@
 
 ## 0. Подготовка (человек)
 
-1. Собрать и залить прошивку с `MIC_ON_CORE1=false` (по умолчанию):
+1. Собрать и залить прошивку с `MIC_ON_CORE1=false` (по умолчанию). Перед
+   сборкой один раз в сессии подключить Xtensa GCC:
    ```bash
+   . ~/export-esp.sh
    cd firmware_s3
    cargo +esp build --release
    espflash flash --monitor --port /dev/ttyACM0
