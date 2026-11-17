@@ -14,7 +14,9 @@ const EXPECTED: &str = include_str!("fixtures/features_parity.txt");
 #[test]
 fn python_and_rust_pcen_features_agree() {
     let samples: Vec<i16> = FIXTURE
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     let expected: Vec<Vec<i8>> = EXPECTED
