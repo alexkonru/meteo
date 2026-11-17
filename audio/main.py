@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import time
+from pathlib import Path
 
 from silero import silero_tts
 import soundfile as sf
@@ -44,6 +45,10 @@ VOICES = {
     },
 }
 
+ROOT = Path(__file__).resolve().parent.parent
+OUT_DIR = ROOT / "sdcard_voices"
+AUDIO_DIR = ROOT / "audio"
+
 NUM_WORKERS = 4
 THREADS_PER_WORKER = 2
 CALENDAR_YEARS = range(2026, 2100)
@@ -51,7 +56,9 @@ CALENDAR_YEARS = range(2026, 2100)
 
 # --- 1. Праздники: парсинг файла + точные правила переходящих дат --------
 
-HOLIDAYS_FILE = "праздники 2026.txt"
+HOLIDAYS_FILE = AUDIO_DIR / "праздники 2026.txt"
+HOLIDAYS_FULL = ROOT / "holidays_full.txt"
+HOLIDAYS_SIGNIFICANT = ROOT / "holidays_significant.txt"
 VOICE_ALL_HOLIDAYS = False
 
 SIGNIFICANT_HOLIDAY_PATTERNS = [
@@ -786,7 +793,7 @@ def _worker_synth(task):
 def collect_tasks(full_bank: dict) -> list:
   tasks = []
   for voice_id, cfg in VOICES.items():
-    out_dir = os.path.join("sdcard_voices", voice_id)
+    out_dir = str(OUT_DIR / voice_id)
     os.makedirs(out_dir, exist_ok=True)
 
     for token, variants in full_bank.items():
@@ -815,7 +822,7 @@ def collect_tasks(full_bank: dict) -> list:
 
 
 def main():
-  with open("/home/alexandr/Документы/GitHub/meteo/audio/phrases_manifest.json", "r", encoding="utf-8") as f:
+  with open(AUDIO_DIR / "phrases_manifest.json", "r", encoding="utf-8") as f:
     manifest = json.load(f)
 
   print(f"Читаю праздники из файла: {HOLIDAYS_FILE}")
@@ -831,23 +838,23 @@ def main():
     holidays = filter_significant_holidays(all_holidays)
     print("  (VOICE_ALL_HOLIDAYS = False → только значимые.)")
 
-  os.makedirs("sdcard_voices", exist_ok=True)
+  OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-  with open("holidays_full.txt", "w", encoding="utf-8") as f:
+  with open(HOLIDAYS_FULL, "w", encoding="utf-8") as f:
     f.write("\n".join(all_holidays))
-  with open("holidays_significant.txt", "w", encoding="utf-8") as f:
+  with open(HOLIDAYS_SIGNIFICANT, "w", encoding="utf-8") as f:
     f.write("\n".join(holidays))
-  print("  Списки сохранены: holidays_full.txt, holidays_significant.txt")
+  print(f"  Списки сохранены: {HOLIDAYS_FULL.name}, {HOLIDAYS_SIGNIFICANT.name}")
 
   holiday_tokens, name_to_token_map, calendar_data = (
       build_holiday_tokens_and_calendar(holidays, name_to_dates)
   )
 
-  map_path = os.path.join("sdcard_voices", "holidays_map.json")
+  map_path = OUT_DIR / "holidays_map.json"
   with open(map_path, "w", encoding="utf-8") as f:
     json.dump(name_to_token_map, f, ensure_ascii=False, indent=2)
 
-  cal_path = os.path.join("sdcard_voices", "holidays_calendar.json")
+  cal_path = OUT_DIR / "holidays_calendar.json"
   with open(cal_path, "w", encoding="utf-8") as f:
     json.dump(calendar_data, f, ensure_ascii=False, indent=2)
   print(f"  Карта и календарь (2026–2040) сохранены: {map_path}, {cal_path}")
