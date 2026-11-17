@@ -49,6 +49,7 @@ static CORE1_STACK: StaticCell<CoreStack<{ 32 * 1024 }>> = StaticCell::new();
 static LAST_AHT_TEMP: BlockingMutex<EspRawMutex, Cell<f32>> = BlockingMutex::new(Cell::new(0.0));
 static LAST_BMP_TEMP: BlockingMutex<EspRawMutex, Cell<f32>> = BlockingMutex::new(Cell::new(0.0));
 
+#[allow(clippy::deref_addrof)]
 fn uart_write_bytes(data: &[u8]) {
     UART_LOCK.lock(|_| unsafe {
         if let Some(tx) = &mut *(&raw mut UART_TX) {
@@ -83,10 +84,7 @@ async fn mode_task(mut rx: UartRx<'static, Blocking>) {
     let mut buffer = [0u8; 16];
     loop {
         if rx.read_ready() {
-            let count = match rx.read(&mut buffer) {
-                Ok(count) => count,
-                Err(_) => 0,
-            };
+            let count = rx.read(&mut buffer).unwrap_or_default();
             for byte in &buffer[..count] {
                 let mode = match byte {
                     b'r' | b'R' => MIC_MODE_RECOGNITION,
@@ -1179,7 +1177,7 @@ async fn main(spawner: Spawner) -> ! {
                 let vad = VOICE_VAD.load(Ordering::Relaxed);
                 let rms = f32::from_bits(MIC_RMS_BITS.load(Ordering::Relaxed));
                 let pops = MIC_POPS.swap(0, Ordering::Relaxed);
-                let process_avg = if blocks == 0 { 0 } else { process_sum / blocks };
+                let process_avg = process_sum.checked_div(blocks).unwrap_or(0);
                 uart_println(format_args!(
                     "mic: blocks={} avg_us={} max_us={} gap_max_us={} pops={} rms={:.0} max_score={:.2} vad={}",
                     blocks, process_avg, process_max, gap_max, pops, rms, max_score, vad
