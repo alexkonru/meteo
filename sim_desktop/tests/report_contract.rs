@@ -1,7 +1,5 @@
 use chrono::{Duration, TimeZone, Utc};
 use core_logic::report::{ReportInput, ReportIntent, ReportOptions, build_report};
-use core_logic::speech::Gender;
-use core_logic::voice_cmd::{ParseOutcome, ScreenId, VoiceCommand, parse_voice_query};
 use core_logic::{
     DailyForecast, ForecastFreshness, ForecastSnapshot, HolidayCalendar, HourlyForecast,
     IndoorReading, OutdoorReading,
@@ -182,29 +180,6 @@ fn every_holiday_token_has_audio() {
     assert!(missing.is_empty(), "missing holiday audio: {missing:?}");
 }
 
-#[test]
-fn all_nav_tokens_have_audio() {
-    for screen in [
-        ScreenId::MainHybrid,
-        ScreenId::MainOutdoor,
-        ScreenId::MainIndoor,
-        ScreenId::Hourly,
-        ScreenId::Weekly,
-        ScreenId::GraphPressure,
-        ScreenId::GraphOutdoorTemp,
-        ScreenId::GraphIndoorTemp,
-        ScreenId::Insights,
-        ScreenId::Slideshow,
-        ScreenId::Settings,
-    ] {
-        assert!(
-            token_has_audio(screen.nav_token()),
-            "missing audio for nav token {}",
-            screen.nav_token()
-        );
-    }
-}
-
 fn test_input() -> ReportInput<'static> {
     let now = Utc.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).unwrap();
     let outdoor = Box::leak(Box::new(OutdoorReading {
@@ -292,105 +267,29 @@ fn test_forecast() -> &'static ForecastSnapshot {
 }
 
 #[test]
-fn all_voice_command_tokens_have_audio() {
+fn all_report_intents_have_audio() {
     let input = test_input();
     let options = ReportOptions::default();
 
-    let commands = [
-        VoiceCommand::SpeakReport(ReportIntent::CurrentSummary),
-        VoiceCommand::SpeakReport(ReportIntent::EveningForecast),
-        VoiceCommand::SpeakReport(ReportIntent::TomorrowForecast),
-        VoiceCommand::SpeakReport(ReportIntent::WeekendForecast),
-        VoiceCommand::SpeakReport(ReportIntent::WeekSummary),
-        VoiceCommand::SpeakReport(ReportIntent::WhenFrost),
-        VoiceCommand::SpeakReport(ReportIntent::WhenStablePlus),
-        VoiceCommand::SpeakReport(ReportIntent::SkiConditions),
-        VoiceCommand::SpeakReport(ReportIntent::AstronomySun),
-        VoiceCommand::SpeakReport(ReportIntent::HolidayToday),
-        VoiceCommand::Navigate(ScreenId::MainHybrid),
-        VoiceCommand::Navigate(ScreenId::Slideshow),
-        VoiceCommand::Navigate(ScreenId::Graphs),
-        VoiceCommand::CurrentTime,
-        VoiceCommand::CurrentDate,
-        VoiceCommand::PressureOnly,
-        VoiceCommand::HumidityOnly,
-        VoiceCommand::VisibilityOnly,
-        VoiceCommand::UvIndexOnly,
-        VoiceCommand::AckReady,
-        VoiceCommand::NextScreen,
-        VoiceCommand::PreviousScreen,
-        VoiceCommand::VolumeUp,
-        VoiceCommand::VolumeDown,
+    let intents = [
+        ReportIntent::CurrentSummary,
+        ReportIntent::EveningForecast,
+        ReportIntent::TomorrowForecast,
+        ReportIntent::WeekendForecast,
+        ReportIntent::WeekSummary,
+        ReportIntent::WhenFrost,
+        ReportIntent::WhenStablePlus,
+        ReportIntent::SkiConditions,
+        ReportIntent::AstronomySun,
+        ReportIntent::HolidayToday,
     ];
 
-    for cmd in commands {
-        let tokens = cmd.response_tokens(&input, &options);
+    for intent in intents {
+        let tokens = build_report(&input, &options, intent);
         let missing: Vec<_> = tokens.iter().filter(|t| !token_has_audio(t)).collect();
         assert!(
             missing.is_empty(),
-            "command {:?} missing audio for tokens: {missing:?}",
-            cmd
+            "intent {intent:?} missing audio for tokens: {missing:?}"
         );
     }
-}
-
-#[test]
-fn parse_voice_query_key_phrases() {
-    assert!(matches!(
-        parse_voice_query("покажи слайдшоу", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::Navigate(ScreenId::Slideshow))
-    ));
-    assert!(matches!(
-        parse_voice_query("какой праздник сегодня", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::SpeakReport(ReportIntent::HolidayToday))
-    ));
-    assert!(matches!(
-        parse_voice_query("сколько времени", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::CurrentTime)
-    ));
-    assert!(matches!(
-        parse_voice_query("какая дата", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::CurrentDate)
-    ));
-    assert!(matches!(
-        parse_voice_query("давление", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::PressureOnly)
-    ));
-    assert!(matches!(
-        parse_voice_query("абракадабра", Gender::Masculine),
-        ParseOutcome::NotUnderstood
-    ));
-    assert_eq!(
-        parse_voice_query("", Gender::Masculine),
-        ParseOutcome::HeardNothing("err_not_heard_m")
-    );
-    assert_eq!(
-        parse_voice_query("", Gender::Feminine),
-        ParseOutcome::HeardNothing("err_not_heard_f")
-    );
-
-    assert!(matches!(
-        parse_voice_query("синоптик", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::AckReady)
-    ));
-    assert!(matches!(
-        parse_voice_query("синоптик какая погода на улице", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::SpeakReport(ReportIntent::CurrentSummary))
-    ));
-    assert!(matches!(
-        parse_voice_query("следующий экран", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::NextScreen)
-    ));
-    assert!(matches!(
-        parse_voice_query("предыдущий экран", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::PreviousScreen)
-    ));
-    assert!(matches!(
-        parse_voice_query("громче", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::VolumeUp)
-    ));
-    assert!(matches!(
-        parse_voice_query("тише", Gender::Masculine),
-        ParseOutcome::Command(VoiceCommand::VolumeDown)
-    ));
 }

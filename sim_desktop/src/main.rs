@@ -8,15 +8,15 @@ use core_logic::report::{
     PressureUnit, ReportInput, ReportIntent, ReportOptions, compute_outdoor_apparent_temperature_c,
     pressure_to_msl_hpa,
 };
+use core_logic::screen::ScreenId;
 use core_logic::ui_model::StationUiState;
-use core_logic::voice_cmd::{ParseOutcome, ScreenId, parse_voice_query};
 use core_logic::{
     DailyForecast, ForecastFreshness, ForecastSnapshot, HolidayCalendar, HolidayEvent,
     HourlyForecast, IndoorReading, OutdoorReading,
 };
 use qrcode::render::svg as svg_render;
 use rand::seq::SliceRandom;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -28,6 +28,8 @@ use std::ops::Neg;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration as StdDuration, SystemTime};
 
@@ -223,18 +225,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let live = Arc::new(Mutex::new(live_sensors));
-    let pending_voice: Arc<Mutex<VecDeque<VoiceEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
     if let Some(serial_path) = config.serial_path.clone() {
-        spawn_serial_reader(
-            serial_path,
-            config.serial_baud,
-            Arc::clone(&live),
-            Arc::clone(&pending_voice),
-        );
+        spawn_serial_reader(serial_path, config.serial_baud, Arc::clone(&live));
     }
     if config.serve_port.is_some() {
-        spawn_udp_listener(Arc::clone(&live), Arc::clone(&pending_voice));
+        spawn_udp_listener(Arc::clone(&live));
     }
+    let audio = AudioPlayer::spawn();
 
     let port = config.serve_port.unwrap_or(8080);
     let local_ip = local_ipv4();
@@ -273,7 +270,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         photos,
         local_ip,
         last_network_check: None,
-        pending_voice,
+        audio,
         weather,
     }));
 
@@ -285,10 +282,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         spawn_weather_worker(Arc::clone(&state.borrow().weather));
         run_web_server(serve_port, Rc::clone(&state))?;
     } else {
-        // CLI mode (no --serve): resolve tokens for --query / --intent and
-        // optionally play them via rodio.
+        // CLI mode (no --serve): resolve tokens for --intent and optionally
+        // play them via rodio.
         let (
-            query_val,
             intent_val,
             play_flag,
             data_dir_val,
@@ -309,7 +305,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             let live = lock_live(&st.live);
             let baro_trend = live.history.trend(st.now, Duration::hours(3), 1.0);
             (
-                st.config.query.clone(),
                 st.config.intent,
                 st.play,
                 st.config.data_dir.clone(),
@@ -351,15 +346,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             baro_trend: baro_trend_val,
         };
 
-        let tokens = if let Some(query) = &query_val {
-            match parse_voice_query(query, sc_val.voice_profile.gender()) {
-                ParseOutcome::Command(cmd) => cmd.response_tokens(&input, &options),
-                ParseOutcome::HeardNothing(t) => vec![t.to_owned()],
-                ParseOutcome::NotUnderstood => vec!["err_not_understood".to_owned()],
-            }
-        } else {
-            core_logic::report::build_report(&input, &options, intent_val)
-        };
+        let tokens = core_logic::report::build_report(&input, &options, intent_val);
 
         println!("tokens: {:?}", tokens);
 
@@ -485,7 +472,7 @@ struct ServerState {
     photos: Rc<RefCell<Vec<String>>>,
     local_ip: String,
     last_network_check: Option<DateTime<Utc>>,
-    pending_voice: Arc<Mutex<VecDeque<VoiceEvent>>>,
+    audio: AudioPlayer,
     weather: Arc<WeatherBackground>,
 }
 
@@ -741,7 +728,6 @@ fn handle_request(
             Ok(http_response(200, "text/html; charset=utf-8", &html))
         }
         ("GET", "/api/state") => {
-            let navigate_to = drain_voice_events(state);
             let now = Utc::now();
             let mut st = state.borrow_mut();
 
@@ -840,14 +826,7 @@ fn handle_request(
                 *st.ui_state.borrow_mut() = updated;
             }
             drop(st);
-            let mut json_value = serde_json::to_value(&*state.borrow().ui_state.borrow())?;
-            if let Some(navigate_to) = navigate_to {
-                json_value.as_object_mut().unwrap().insert(
-                    "navigate_to".to_owned(),
-                    serde_json::Value::String(navigate_to),
-                );
-            }
-            let json = serde_json::to_string(&json_value)?;
+            let json = serde_json::to_string(&*state.borrow().ui_state.borrow())?;
             Ok(http_response(200, "application/json", &json))
         }
         ("GET", "/api/config") => {
@@ -957,116 +936,29 @@ fn handle_request(
             };
             Ok(http_response(200, "application/json", &json))
         }
-        ("POST", "/api/voice") => {
-            let req: VoiceRequest = serde_json::from_str(&body)?;
-            let (
-                now_val,
-                connected_val,
-                freshness_val,
-                holidays_val,
-                data_dir_val,
-                play_flag,
-                forecast_clone,
-                sc_val,
-            ) = {
-                let st = state.borrow();
-                let sc = st.station_config.borrow();
-                (
-                    Utc::now(),
-                    st.connected,
-                    st.freshness,
-                    st.holidays.clone(),
-                    st.config.data_dir.clone(),
-                    st.play,
-                    st.forecast.borrow().clone(),
-                    sc.clone(),
-                )
-            };
-            let options = ReportOptions {
-                utc_offset_seconds: sc_val.utc_offset_seconds,
-                include_time: true,
-                max_holidays: 2,
-                pressure_unit: sc_val.pressure_unit,
-                detailed: sc_val.detailed_temp,
-            };
-            let (raw_outdoor_val, raw_indoor_val, baro_trend_val) = {
-                let st = state.borrow();
-                let live = lock_live(&st.live);
-                (
-                    live.outdoor,
-                    live.indoor,
-                    live.history.trend(now_val, Duration::hours(3), 1.0),
-                )
-            };
-            let (outdoor_cal, indoor_cal) = calibrate_readings(
-                &sc_val,
-                raw_outdoor_val,
-                raw_indoor_val,
-                forecast_clone.as_ref(),
-                now_val,
-            );
-            let input = ReportInput {
-                now: now_val,
-                connected: connected_val,
-                outdoor: outdoor_cal.as_ref(),
-                indoor: indoor_cal.as_ref(),
-                forecast: forecast_clone.as_ref(),
-                freshness: freshness_val,
-                holidays: &holidays_val,
-                baro_trend: baro_trend_val,
-            };
-            let (tokens, navigate_to) =
-                match parse_voice_query(&req.query, sc_val.voice_profile.gender()) {
-                    ParseOutcome::Command(cmd) => {
-                        let tokens = cmd.response_tokens(&input, &options);
-                        let navigate = match &cmd {
-                            // В JSON идёт web-ключ экрана (main, hourly, ...),
-                            // а в WAV-токенах — реальный nav_token из аудиобанка.
-                            core_logic::voice_cmd::VoiceCommand::Navigate(screen) => {
-                                Some(screen.web_key().to_owned())
-                            }
-                            _ => None,
-                        };
-                        (tokens, navigate)
-                    }
-                    ParseOutcome::HeardNothing(t) => (vec![t.to_owned()], None),
-                    ParseOutcome::NotUnderstood => (vec!["err_not_understood".to_owned()], None),
-                };
-
-            // Real WAV playback when --play is set.
-            if play_flag {
-                let local_hour = now_val
-                    .with_timezone(
-                        &chrono::FixedOffset::east_opt(sc_val.utc_offset_seconds).unwrap(),
-                    )
-                    .hour();
-                let gain = sc_val.effective_audio_gain(Some(local_hour));
-                let paths = resolve_tokens_to_paths(
-                    &data_dir_val,
-                    sc_val.voice_profile.dir_name(),
-                    &tokens,
-                );
-                if !paths.is_empty()
-                    && let Err(e) = play_audio(&paths, gain)
-                {
-                    eprintln!("play error: {e}");
-                }
+        ("GET", "/api/summary") => {
+            let speaking = state.borrow().audio.is_speaking();
+            let json = serde_json::to_string(&serde_json::json!({"speaking": speaking}))?;
+            Ok(http_response(200, "application/json", &json))
+        }
+        ("POST", "/api/summary") => {
+            let audio = state.borrow().audio.clone();
+            if audio.is_speaking() {
+                audio.stop();
+                let json = serde_json::to_string(&serde_json::json!({"speaking": false}))?;
+                return Ok(http_response(200, "application/json", &json));
             }
-
-            let mut json = serde_json::json!({
-                "tokens": tokens,
-                "query": req.query
-            });
-            if let Some(nav) = navigate_to {
-                json.as_object_mut()
-                    .unwrap()
-                    .insert("navigate_to".to_owned(), serde_json::Value::String(nav));
-            }
-            Ok(http_response(
-                200,
-                "application/json",
-                &serde_json::to_string(&json)?,
-            ))
+            let SummaryAudio {
+                tokens,
+                paths,
+                gain,
+            } = current_summary_audio(state)?;
+            let speaking = audio.play(paths, gain);
+            let json = serde_json::to_string(&serde_json::json!({
+                "speaking": speaking,
+                "tokens": tokens
+            }))?;
+            Ok(http_response(200, "application/json", &json))
         }
         ("POST", "/api/voice-preview") => {
             let req: VoicePreviewRequest = serde_json::from_str(&body)?;
@@ -1134,24 +1026,75 @@ fn handle_request(
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct VoiceRequest {
-    query: String,
+struct SummaryAudio {
+    tokens: Vec<String>,
+    paths: Vec<PathBuf>,
+    gain: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VoiceEventKind {
-    WakeWord,
-    Command,
-    NotUnderstood,
-    NotHeard,
-}
-
-#[derive(Debug, Clone)]
-struct VoiceEvent {
-    kind: VoiceEventKind,
-    query: String,
-    confidence: f32,
+fn current_summary_audio(state: &Rc<RefCell<ServerState>>) -> Result<SummaryAudio, Box<dyn Error>> {
+    let now_val = Utc::now();
+    let (
+        connected_val,
+        freshness_val,
+        holidays_val,
+        data_dir_val,
+        forecast_clone,
+        sc_val,
+        raw_outdoor_val,
+        raw_indoor_val,
+        baro_trend_val,
+    ) = {
+        let st = state.borrow();
+        let sc = st.station_config.borrow();
+        let live = lock_live(&st.live);
+        (
+            st.connected,
+            st.freshness,
+            st.holidays.clone(),
+            st.config.data_dir.clone(),
+            st.forecast.borrow().clone(),
+            sc.clone(),
+            live.outdoor,
+            live.indoor,
+            live.history.trend(now_val, Duration::hours(3), 1.0),
+        )
+    };
+    let options = ReportOptions {
+        utc_offset_seconds: sc_val.utc_offset_seconds,
+        include_time: true,
+        max_holidays: 2,
+        pressure_unit: sc_val.pressure_unit,
+        detailed: sc_val.detailed_temp,
+    };
+    let (outdoor_cal, indoor_cal) = calibrate_readings(
+        &sc_val,
+        raw_outdoor_val,
+        raw_indoor_val,
+        forecast_clone.as_ref(),
+        now_val,
+    );
+    let input = ReportInput {
+        now: now_val,
+        connected: connected_val,
+        outdoor: outdoor_cal.as_ref(),
+        indoor: indoor_cal.as_ref(),
+        forecast: forecast_clone.as_ref(),
+        freshness: freshness_val,
+        holidays: &holidays_val,
+        baro_trend: baro_trend_val,
+    };
+    let tokens = core_logic::report::build_report(&input, &options, ReportIntent::CurrentSummary);
+    let local_hour = now_val
+        .with_timezone(&chrono::FixedOffset::east_opt(sc_val.utc_offset_seconds).unwrap())
+        .hour();
+    let gain = sc_val.effective_audio_gain(Some(local_hour));
+    let paths = resolve_tokens_to_paths(&data_dir_val, sc_val.voice_profile.dir_name(), &tokens);
+    Ok(SummaryAudio {
+        tokens,
+        paths,
+        gain,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1211,22 +1154,11 @@ body { display: flex; align-items: center; justify-content: center; }
 .nav-next { right: 2px; }
 .nav-arrow svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
 
-.mic-btn { position: absolute; bottom: 2px; right: 2px; width: 24px; height: 24px; background: transparent; border: none; box-shadow: none; z-index: 25; cursor: pointer; display: flex; align-items: center; justify-content: center; color: #38BDF8; }
-.mic-btn:hover { background: transparent; color: #F8FAFC; }
-.mic-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-
-.modal { position: absolute; top: 0; left: 0; right: 0; bottom: 28px; background: rgba(15,23,42,0.96); z-index: 30; display: none; flex-direction: column; gap: 8px; padding: 10px; }
-.modal.active { display: flex; }
-.modal h3 { color: #38BDF8; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; margin: 0; }
-.modal input[type=text] { width: 100%; padding: 6px 8px; background: #16213E; border: 1px solid #334155; border-radius: 6px; color: #E0E0E0; font-size: 13px; outline: none; }
-.modal input[type=text]:focus { border-color: #2563EB; }
-.chip-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex: 1; }
-.chip { background: #16213E; border: 1px solid #334155; border-radius: 6px; padding: 7px 8px; color: #E0E0E0; font-size: 12px; text-align: left; cursor: pointer; }
-.chip:hover { background: #1F3A5F; }
-.modal-actions { display: flex; gap: 6px; margin-top: 6px; }
-.btn { flex: 1; background: #2563EB; border: none; border-radius: 6px; padding: 7px; color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; }
-.btn.secondary { background: #1E293B; color: #E2E8F0; }
-.btn:hover { filter: brightness(1.15); }
+.summary-btn { position: absolute; bottom: 2px; right: 2px; width: 26px; height: 26px; background: transparent; border: none; box-shadow: none; z-index: 25; cursor: pointer; display: flex; align-items: center; justify-content: center; color: #38BDF8; border-radius: 50%; }
+.summary-btn:hover { background: transparent; color: #F8FAFC; }
+.summary-btn.speaking { color: #F8FAFC; background: rgba(56,189,248,0.2); }
+.summary-btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.summary-btn.speaking svg { fill: currentColor; stroke: none; }
 
 .main-grid { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 36px; gap: 8px; height: 100%; padding: 8px 24px 8px 24px; }
 .card { background: rgba(30,41,59,0.55); border: 1px solid #334155; border-radius: 10px; height: 100%; display: flex; flex-direction: column; overflow: hidden; padding: 8px 12px; }
@@ -1553,25 +1485,9 @@ body { display: flex; align-items: center; justify-content: center; }
 <div class="nav-arrow nav-prev" id="nav-prev"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></div>
 <div class="nav-arrow nav-next" id="nav-next"><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
 
-<button class="mic-btn" id="mic-btn">
-<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+<button class="summary-btn" id="summary-btn" title="Озвучить сводку" aria-label="Озвучить сводку">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M18.36 5.64a9 9 0 0 1 0 12.73"/></svg>
 </button>
-
-<div class="modal" id="voice-modal">
-<h3>Голосовой запрос</h3>
-<input type="text" id="voice-query" placeholder="Голосовая фраза..." />
-<div class="chip-row">
-<button class="chip" onclick="sendVoiceCommand('погода сейчас')">Погода сейчас</button>
-<button class="chip" onclick="sendVoiceCommand('на завтра')">На завтра</button>
-<button class="chip" onclick="sendVoiceCommand('на неделю')">На неделю</button>
-<button class="chip" onclick="sendVoiceCommand('что для лыж?')">Что для лыж?</button>
-<button class="chip" onclick="sendVoiceCommand('какой праздник?')">Какой праздник?</button>
-</div>
-<div class="modal-actions">
-<button class="btn" onclick="sendVoiceInput()">Отправить</button>
-<button class="btn secondary" onclick="closeVoiceModal()">Закрыть</button>
-</div>
-</div>
 </div>
 </div>
 
@@ -1605,11 +1521,6 @@ async function loadState(){
       if (SCREENS.length===0) SCREENS = [...SCREENS_ALL];
       current = Math.min(current, SCREENS.length-1);
     }
-    if(state.navigate_to){
-      if(state.navigate_to==='__next') next();
-      else if(state.navigate_to==='__prev') prev();
-      else if(SCREENS.includes(state.navigate_to)) showScreen(SCREENS.indexOf(state.navigate_to));
-    }
     try{ rawConfig = await fetch('/api/config').then(rc=>rc.json()); }catch(e){}
     renderAll(state);
     updateClock();
@@ -1635,8 +1546,11 @@ function wifiSVG(mode, forecastStale){
 function speakerSVG(){
   return '<svg class="speaker" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M12 19v2M12 15v2M12 11v2M12 7v2M12 3v2"/></svg>';
 }
-function micSVG(){
-  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>';
+function summaryIcon(speaking){
+  if(speaking){
+    return '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
+  }
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M18.36 5.64a9 9 0 0 1 0 12.73"/></svg>';
 }
 function weatherIconInner(code){
   const n = typeof code==='number'?code:(parseInt(code,10)||0);
@@ -2148,27 +2062,46 @@ function renderAll(st){
   renderSettings(st.settings||{});
 }
 
-async function sendVoiceCommand(text){
+let summaryPollTimer = null;
+let summaryBusy = false;
+let summaryLastToggle = 0;
+function setSummaryButton(speaking){
+  const button = document.getElementById('summary-btn');
+  if(!button) return;
+  button.classList.toggle('speaking', !!speaking);
+  button.innerHTML = summaryIcon(!!speaking);
+  const label = speaking ? 'Остановить озвучку' : 'Озвучить сводку';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  if(!speaking && summaryPollTimer){
+    clearInterval(summaryPollTimer);
+    summaryPollTimer = null;
+  }
+}
+function startSummaryPolling(){
+  if(summaryPollTimer) return;
+  summaryPollTimer = setInterval(syncSummaryStatus, 700);
+}
+async function syncSummaryStatus(){
   try{
-    const r = await fetch('/api/voice',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:text})});
-    const d = await r.json();
-    closeVoiceModal();
-    if(d.navigate_to){
-      if(SCREENS.includes(d.navigate_to)){
-        showScreen(SCREENS.indexOf(d.navigate_to));
-      }
-    }
-  }catch(e){ console.error('voice', e); closeVoiceModal(); }
+    const data = await fetch('/api/summary').then(r=>r.json());
+    setSummaryButton(!!data.speaking);
+    if(data.speaking) startSummaryPolling();
+  }catch(e){ console.error('summary status', e); }
 }
-async function sendVoiceInput(){
-  const inp = document.getElementById('voice-query');
-  const text = inp.value;
-  if(!text.trim()) return;
-  await sendVoiceCommand(text);
-  inp.value='';
+async function toggleSummary(){
+  const now = Date.now();
+  if(summaryBusy || now - summaryLastToggle < 300) return;
+  summaryBusy = true;
+  summaryLastToggle = now;
+  try{
+    const r = await fetch('/api/summary',{method:'POST'});
+    const data = await r.json();
+    setSummaryButton(!!data.speaking);
+    if(data.speaking) startSummaryPolling();
+  }catch(e){ console.error('summary', e); }
+  finally{ summaryBusy = false; }
 }
-function openVoiceModal(){ document.getElementById('voice-modal').classList.add('active'); }
-function closeVoiceModal(){ document.getElementById('voice-modal').classList.remove('active'); }
 
 function initWeatherCanvas(){
   const canvas = document.getElementById('weather-canvas');
@@ -2268,21 +2201,20 @@ document.addEventListener('DOMContentLoaded',async()=>{
   setInterval(updateClock,1000);
   setInterval(loadState,5000);
   document.addEventListener('keydown',(e)=>{
-    if(document.getElementById('voice-modal').classList.contains('active')) return;
     if(document.getElementById('qr-overlay').classList.contains('active')){
       if(e.key==='Escape'||e.key==='Enter'){ e.preventDefault(); closeQrOverlay(); }
       return;
     }
     if(e.key==='ArrowLeft'){ e.preventDefault(); prev(); }
     if(e.key==='ArrowRight'){ e.preventDefault(); next(); }
-    if(e.key==='Enter'){ e.preventDefault(); openVoiceModal(); }
+    if(e.key==='Enter'){ e.preventDefault(); toggleSummary(); }
   });
   document.getElementById('nav-prev').addEventListener('click',prev);
   document.getElementById('nav-next').addEventListener('click',next);
-  document.getElementById('mic-btn').addEventListener('click',openVoiceModal);
-  document.getElementById('voice-query').addEventListener('keypress',(e)=>{ if(e.key==='Enter') sendVoiceInput(); });
+  document.getElementById('summary-btn').addEventListener('click',toggleSummary);
   await refreshSlideshow();
   await loadState();
+  await syncSummaryStatus();
 });
 </script>
 </body>
@@ -3025,14 +2957,13 @@ fn print_help() {
            --altitude METERS    altitude above sea level in meters (default: {DEFAULT_ALTITUDE_M})\n\
            --intent INTENT      report intent: current, evening, tomorrow, weekend,\n\
                                 week, frost, plus, ski, sun, holiday (default: current)\n\
-           --query TEXT         voice query to parse and speak\n\
            --search-city NAME   search city via Open-Meteo Geocoding API\n\
            --config PATH        station config JSON (default: cache/station_config.json)\n\
            --save-config        save station config to JSON\n\
            --serve PORT         start web settings portal on PORT\n\
            --serial PATH        read live sensor JSON from serial port\n\
                                 (auto: /dev/ttyACM0 when --serve is used)\n\
-           --serial-baud N      serial baud rate (default: 921600)\n\
+           --serial-baud N      serial baud rate (default: 115200)\n\
            --help               show this help"
     );
 }
@@ -3054,7 +2985,6 @@ struct Config {
     utc_offset_seconds: i32,
     pressure_unit: PressureUnit,
     intent: ReportIntent,
-    query: Option<String>,
     search_city: Option<String>,
     config_path: PathBuf,
     save_config: bool,
@@ -3069,7 +2999,7 @@ impl Config {
             cache_path: PathBuf::from("cache/forecast.json"),
             sensors_path: None,
             serial_path: None,
-            serial_baud: 921_600,
+            serial_baud: 115_200,
             fetch: false,
             play: false,
             latitude: DEFAULT_LATITUDE,
@@ -3078,7 +3008,6 @@ impl Config {
             utc_offset_seconds: DEFAULT_UTC_OFFSET_SECONDS,
             pressure_unit: PressureUnit::Pascal,
             intent: ReportIntent::CurrentSummary,
-            query: None,
             search_city: None,
             config_path: PathBuf::from("cache/station_config.json"),
             save_config: false,
@@ -3116,9 +3045,6 @@ impl Config {
                 }
                 "--intent" => {
                     config.intent = parse_intent(&next_value(&mut args, "--intent")?)?;
-                }
-                "--query" => {
-                    config.query = Some(next_value(&mut args, "--query")?);
                 }
                 "--altitude" => {
                     config.altitude_m = next_value(&mut args, "--altitude")?.parse()?;
@@ -4072,12 +3998,7 @@ fn open_serial_port(port: &Path, baud: u32) -> Result<File, Box<dyn Error>> {
 
 /// Фоновый поток чтения /dev/ttyACM0. При обрыве порта не падает,
 /// а раз в 3 секунды пробует открыть его снова.
-fn spawn_serial_reader(
-    port: PathBuf,
-    baud: u32,
-    live: Arc<Mutex<LiveSensors>>,
-    pending_voice: Arc<Mutex<VecDeque<VoiceEvent>>>,
-) {
+fn spawn_serial_reader(port: PathBuf, baud: u32, live: Arc<Mutex<LiveSensors>>) {
     std::thread::spawn(move || {
         println!("serial: reading live sensors from {}", port.display());
         loop {
@@ -4087,16 +4008,7 @@ fn spawn_serial_reader(
                     let reader = BufReader::new(file);
                     for line in reader.lines() {
                         match line {
-                            Ok(line) => {
-                                if let Some(index) = line.find("VOICE_EVENT:") {
-                                    enqueue_voice_payload(
-                                        line[index + "VOICE_EVENT:".len()..].trim(),
-                                        &pending_voice,
-                                    );
-                                } else {
-                                    handle_sensor_text(&line, &live, "serial");
-                                }
-                            }
+                            Ok(line) => handle_sensor_text(&line, &live, "serial"),
                             Err(error) => {
                                 eprintln!(
                                     "serial: read error on {}: {error}; reconnecting",
@@ -4120,169 +4032,7 @@ fn spawn_serial_reader(
     });
 }
 
-/// Processes commands received from the ESP32 over UDP.
-///
-/// Runs on the HTTP thread so it can read live sensor data and update the
-/// persisted station configuration. Returns a one-shot navigation target for
-/// the browser (`main`, `hourly`, `__next`, `__prev`, ...).
-fn drain_voice_events(state: &Rc<RefCell<ServerState>>) -> Option<String> {
-    let events: Vec<VoiceEvent> = {
-        let st = state.borrow();
-        let mut queue = st
-            .pending_voice
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.drain(..).collect()
-    };
-
-    let mut navigate_to = None;
-    let now_val = Utc::now();
-    for event in events {
-        let (
-            connected_val,
-            freshness_val,
-            holidays_val,
-            data_dir_val,
-            play_flag,
-            forecast_clone,
-            sc_val,
-            raw_outdoor_val,
-            raw_indoor_val,
-            baro_trend_val,
-        ) = {
-            let st = state.borrow();
-            let sc = st.station_config.borrow();
-            let live = lock_live(&st.live);
-            (
-                st.connected,
-                st.freshness,
-                st.holidays.clone(),
-                st.config.data_dir.clone(),
-                st.play,
-                st.forecast.borrow().clone(),
-                sc.clone(),
-                live.outdoor,
-                live.indoor,
-                live.history.trend(now_val, Duration::hours(3), 1.0),
-            )
-        };
-
-        let options = ReportOptions {
-            utc_offset_seconds: sc_val.utc_offset_seconds,
-            include_time: true,
-            max_holidays: 2,
-            pressure_unit: sc_val.pressure_unit,
-            detailed: sc_val.detailed_temp,
-        };
-        let (outdoor_cal, indoor_cal) = calibrate_readings(
-            &sc_val,
-            raw_outdoor_val,
-            raw_indoor_val,
-            forecast_clone.as_ref(),
-            now_val,
-        );
-        let input = ReportInput {
-            now: now_val,
-            connected: connected_val,
-            outdoor: outdoor_cal.as_ref(),
-            indoor: indoor_cal.as_ref(),
-            forecast: forecast_clone.as_ref(),
-            freshness: freshness_val,
-            holidays: &holidays_val,
-            baro_trend: baro_trend_val,
-        };
-
-        let mut volume_delta = 0i16;
-        let (tokens, event_navigate) = match event.kind {
-            VoiceEventKind::WakeWord => (vec!["ack_ready".to_owned()], None),
-            VoiceEventKind::NotUnderstood => (vec!["err_not_understood".to_owned()], None),
-            VoiceEventKind::NotHeard => {
-                let token = match sc_val.voice_profile.gender() {
-                    core_logic::speech::Gender::Masculine => "err_not_heard_m",
-                    core_logic::speech::Gender::Feminine => "err_not_heard_f",
-                };
-                (vec![token.to_owned()], None)
-            }
-            VoiceEventKind::Command => {
-                match parse_voice_query(&event.query, sc_val.voice_profile.gender()) {
-                    ParseOutcome::Command(command) => {
-                        let tokens = command.response_tokens(&input, &options);
-                        let navigate = match &command {
-                            core_logic::voice_cmd::VoiceCommand::Navigate(screen) => {
-                                Some(screen.web_key().to_owned())
-                            }
-                            core_logic::voice_cmd::VoiceCommand::NextScreen => {
-                                Some("__next".to_owned())
-                            }
-                            core_logic::voice_cmd::VoiceCommand::PreviousScreen => {
-                                Some("__prev".to_owned())
-                            }
-                            core_logic::voice_cmd::VoiceCommand::VolumeUp => {
-                                volume_delta = 5;
-                                None
-                            }
-                            core_logic::voice_cmd::VoiceCommand::VolumeDown => {
-                                volume_delta = -5;
-                                None
-                            }
-                            _ => None,
-                        };
-                        (tokens, navigate)
-                    }
-                    ParseOutcome::HeardNothing(token) => (vec![token.to_owned()], None),
-                    ParseOutcome::NotUnderstood => (vec!["err_not_understood".to_owned()], None),
-                }
-            }
-        };
-
-        println!(
-            "voice: {:?} query='{}' conf={:.2} -> {:?}",
-            event.kind, event.query, event.confidence, tokens
-        );
-
-        if volume_delta != 0 {
-            let (config_for_save, sc_for_save) = {
-                let st = state.borrow();
-                let mut sc = st.station_config.borrow_mut();
-                let next = (sc.volume_pct as i16 + volume_delta).clamp(0, 100);
-                sc.volume_pct = next as u8;
-                (st.config.clone(), sc.clone())
-            };
-            if let Err(error) = save_station_config(&config_for_save, &sc_for_save) {
-                eprintln!("voice: cannot save volume: {error}");
-            }
-        }
-
-        if let Some(nav) = event_navigate {
-            navigate_to = Some(nav);
-        }
-
-        if play_flag && !tokens.is_empty() {
-            let gain = sc_val.effective_audio_gain(Some(
-                now_val
-                    .with_timezone(
-                        &chrono::FixedOffset::east_opt(sc_val.utc_offset_seconds).unwrap(),
-                    )
-                    .hour(),
-            ));
-            let paths =
-                resolve_tokens_to_paths(&data_dir_val, sc_val.voice_profile.dir_name(), &tokens);
-            if !paths.is_empty() {
-                std::thread::spawn(move || {
-                    if let Err(error) = play_audio(&paths, gain) {
-                        eprintln!("voice: playback failed: {error}");
-                    }
-                });
-            }
-        }
-    }
-    navigate_to
-}
-
-fn spawn_udp_listener(
-    live: Arc<Mutex<LiveSensors>>,
-    pending_voice: Arc<Mutex<VecDeque<VoiceEvent>>>,
-) {
+fn spawn_udp_listener(live: Arc<Mutex<LiveSensors>>) {
     std::thread::spawn(move || {
         let socket = match UdpSocket::bind(("0.0.0.0", 4210)) {
             Ok(socket) => socket,
@@ -4291,19 +4041,12 @@ fn spawn_udp_listener(
                 return;
             }
         };
-        println!("wifi: listening for sensor and voice payloads on UDP :4210");
+        println!("wifi: listening for sensor payloads on UDP :4210");
         let mut buffer = [0u8; 2048];
         loop {
             match socket.recv_from(&mut buffer) {
                 Ok((len, address)) => {
                     let text = String::from_utf8_lossy(&buffer[..len]);
-                    if let Some(index) = text.find("VOICE_EVENT:") {
-                        enqueue_voice_payload(
-                            text[index + "VOICE_EVENT:".len()..].trim(),
-                            &pending_voice,
-                        );
-                        continue;
-                    }
                     handle_sensor_text(&text, &live, "wifi");
                     if !text.contains("SENSOR_JSON:") {
                         eprintln!("wifi: ignored packet from {address}");
@@ -4316,49 +4059,6 @@ fn spawn_udp_listener(
             }
         }
     });
-}
-
-fn enqueue_voice_payload(payload: &str, pending: &Arc<Mutex<VecDeque<VoiceEvent>>>) {
-    let Some(kind) = parse_voice_event(payload) else {
-        eprintln!("voice: unknown event: {payload}");
-        return;
-    };
-    let (query, confidence) = if kind == VoiceEventKind::Command {
-        let value: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
-        (
-            value
-                .get("query")
-                .and_then(|query| query.as_str())
-                .unwrap_or_default()
-                .to_owned(),
-            value
-                .get("confidence")
-                .and_then(|confidence| confidence.as_f64())
-                .unwrap_or(0.0) as f32,
-        )
-    } else {
-        (String::new(), 0.0)
-    };
-    println!("voice: {kind:?} event");
-    pending
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push_back(VoiceEvent {
-            kind,
-            query,
-            confidence,
-        });
-}
-
-fn parse_voice_event(payload: &str) -> Option<VoiceEventKind> {
-    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
-    match value.get("event").and_then(|event| event.as_str())? {
-        "wake_word" => Some(VoiceEventKind::WakeWord),
-        "command" => Some(VoiceEventKind::Command),
-        "not_understood" => Some(VoiceEventKind::NotUnderstood),
-        "not_heard" => Some(VoiceEventKind::NotHeard),
-        _ => None,
-    }
 }
 
 fn handle_sensor_text(text: &str, live: &Arc<Mutex<LiveSensors>>, source: &str) {
@@ -4564,6 +4264,138 @@ fn resolve_tokens_to_paths(data_dir: &Path, voice_dir: &str, tokens: &[String]) 
         .collect()
 }
 
+enum AudioCommand {
+    Play { paths: Vec<PathBuf>, gain: f32 },
+    Stop,
+}
+
+#[derive(Clone)]
+struct AudioPlayer {
+    tx: mpsc::Sender<AudioCommand>,
+    speaking: Arc<AtomicBool>,
+}
+
+impl AudioPlayer {
+    fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let speaking = Arc::new(AtomicBool::new(false));
+        let worker_speaking = Arc::clone(&speaking);
+        std::thread::spawn(move || audio_worker(rx, worker_speaking));
+        Self { tx, speaking }
+    }
+
+    fn play(&self, paths: Vec<PathBuf>, gain: f32) -> bool {
+        if paths.is_empty() || gain <= 0.0 {
+            self.speaking.store(false, Ordering::Relaxed);
+            return false;
+        }
+        self.speaking.store(true, Ordering::Relaxed);
+        if self.tx.send(AudioCommand::Play { paths, gain }).is_err() {
+            self.speaking.store(false, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn stop(&self) {
+        self.speaking.store(false, Ordering::Relaxed);
+        let _ = self.tx.send(AudioCommand::Stop);
+    }
+
+    fn is_speaking(&self) -> bool {
+        self.speaking.load(Ordering::Relaxed)
+    }
+}
+
+fn audio_worker(rx: mpsc::Receiver<AudioCommand>, speaking: Arc<AtomicBool>) {
+    let mut output: Option<(rodio::OutputStream, rodio::OutputStreamHandle)> = None;
+    let mut sink: Option<rodio::Sink> = None;
+
+    loop {
+        match rx.recv_timeout(StdDuration::from_millis(100)) {
+            Ok(AudioCommand::Play { paths, gain }) => {
+                if let Some(previous) = sink.take() {
+                    previous.stop();
+                }
+                if gain <= 0.0 || paths.is_empty() {
+                    speaking.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                if output.is_none() {
+                    match rodio::OutputStream::try_default() {
+                        Ok(stream) => output = Some(stream),
+                        Err(error) => {
+                            eprintln!("audio: cannot open output device: {error}");
+                            speaking.store(false, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
+                let handle = match output.as_ref() {
+                    Some((_, handle)) => handle,
+                    None => {
+                        speaking.store(false, Ordering::Relaxed);
+                        continue;
+                    }
+                };
+                let next = match rodio::Sink::try_new(handle) {
+                    Ok(sink) => sink,
+                    Err(error) => {
+                        eprintln!("audio: cannot create sink: {error}");
+                        speaking.store(false, Ordering::Relaxed);
+                        continue;
+                    }
+                };
+                next.set_volume(gain);
+                let mut appended = 0usize;
+                for path in &paths {
+                    let file = match File::open(path) {
+                        Ok(file) => file,
+                        Err(error) => {
+                            eprintln!("audio: cannot open {}: {error}", path.display());
+                            continue;
+                        }
+                    };
+                    match rodio::Decoder::new(BufReader::new(file)) {
+                        Ok(source) => {
+                            next.append(source);
+                            appended += 1;
+                        }
+                        Err(error) => {
+                            eprintln!("audio: cannot decode {}: {error}", path.display());
+                        }
+                    }
+                }
+                if appended == 0 {
+                    speaking.store(false, Ordering::Relaxed);
+                } else {
+                    sink = Some(next);
+                    speaking.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok(AudioCommand::Stop) => {
+                if let Some(previous) = sink.take() {
+                    previous.stop();
+                }
+                speaking.store(false, Ordering::Relaxed);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if sink.as_ref().is_some_and(rodio::Sink::empty) {
+                    sink = None;
+                    speaking.store(false, Ordering::Relaxed);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(previous) = sink.take() {
+                    previous.stop();
+                }
+                speaking.store(false, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+}
+
 fn play_audio(paths: &[PathBuf], gain: f32) -> Result<(), Box<dyn Error>> {
     // Тихие часы/нулевая громкость: не открываем аудиопоток вообще.
     if gain <= 0.0 {
@@ -4618,27 +4450,6 @@ mod tests {
         };
         let (outdoor, _) = calibrate_readings(&config, Some(raw), None, Some(&forecast), now);
         assert_eq!(outdoor.unwrap().temperature_c, 22.0);
-    }
-
-    #[test]
-    fn voice_event_parser_detects_commands() {
-        assert_eq!(parse_voice_event("not json"), None);
-        assert_eq!(
-            parse_voice_event(r#"{"event":"command","query":"громче","confidence":0.9}"#),
-            Some(VoiceEventKind::Command)
-        );
-        assert_eq!(
-            parse_voice_event(r#"{"event":"not_understood"}"#),
-            Some(VoiceEventKind::NotUnderstood)
-        );
-        assert_eq!(
-            parse_voice_event(r#"{"event":"not_heard"}"#),
-            Some(VoiceEventKind::NotHeard)
-        );
-        assert_eq!(
-            parse_voice_event(r#"{"event":"wake_word"}"#),
-            Some(VoiceEventKind::WakeWord)
-        );
     }
 
     fn met_payload(days: usize) -> Vec<u8> {

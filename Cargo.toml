@@ -17,8 +17,6 @@ serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 # Генерация случайных вариантов фраз (чтобы диктор не повторялся)
 rand = "0.8"
-# Детерминированные float-функции для no_std DSP-тракта
-libm = "0.2"
 # Наш собственный крейт ядра
 core_logic = { path = "core_logic" }
 # Кодирование параметров URL для Geocoding API

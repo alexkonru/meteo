@@ -10,12 +10,11 @@ use std::collections::BTreeMap;
 pub mod config;
 pub mod geocoding;
 pub mod history;
-pub mod kws;
 pub mod open_meteo;
 pub mod report;
+pub mod screen;
 pub mod speech;
 pub mod ui_model;
-pub mod voice_cmd;
 
 pub const FORECAST_DAYS: usize = 7;
 pub const HOLIDAY_FIRST_YEAR: i32 = 2026;

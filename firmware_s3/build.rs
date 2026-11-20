@@ -9,14 +9,9 @@ fn main() {
     let config_path = Path::new("..").join("cache").join("station_config.json");
 
     let mut networks: Vec<(String, String)> = Vec::new();
-    let mut mic_gain_db: f32 = 0.0;
     if config_path.exists() {
         if let Ok(text) = fs::read_to_string(&config_path) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                mic_gain_db = value
-                    .get("mic_gain_db")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as f32;
                 if let Some(arr) = value.get("wifi_networks").and_then(|v| v.as_array()) {
                     for item in arr {
                         let ssid = item
@@ -39,8 +34,8 @@ fn main() {
     }
 
     // Сети и пароли берутся только из `cache/station_config.json`
-    // (gitignored) и переменных окружения. В репозитории секретов нет:
-    // при отсутствии конфигурации список сетей остаётся пустым.
+    // (gitignored). В репозитории секретов нет: при отсутствии конфигурации
+    // список сетей остаётся пустым.
 
     let mut content = String::from("pub const WIFI_NETWORKS: &[(&str, &str)] = &[\n");
     for (ssid, pass) in &networks {
@@ -51,15 +46,9 @@ fn main() {
         ));
     }
     content.push_str("];\n");
-    content.push_str(&format!(
-        "pub const MIC_GAIN_DB: f32 = {:.1};\n",
-        mic_gain_db
-    ));
 
     let dest = Path::new(&out_dir).join("wifi_networks.rs");
     fs::write(&dest, content).expect("write wifi_networks.rs");
 
     println!("cargo:rerun-if-changed=../cache/station_config.json");
-    println!("cargo:rerun-if-changed=../core_logic/src/kws.rs");
-    println!("cargo:rerun-if-changed=../core_logic/src/kws_weights.rs");
 }

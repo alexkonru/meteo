@@ -2,7 +2,7 @@
 //! сеть Wi-Fi, экран, тихие часы, калибровка датчиков и генерация QR-кодов.
 
 use crate::report::PressureUnit;
-use crate::voice_cmd::ScreenId;
+use crate::screen::ScreenId;
 use serde::{Deserialize, Serialize};
 
 /// Голосовой профиль, соответствующий каталогу на SD-карте.
@@ -23,14 +23,6 @@ impl VoiceProfile {
             Self::EugeneWarm => "voice_2_eugene_warm",
             Self::Kseniya => "voice_3_kseniya",
             Self::XeniaSoft => "voice_4_xenia_soft",
-        }
-    }
-
-    /// Пол диктора для выбора формы токена ошибки «не расслышал».
-    pub fn gender(self) -> crate::speech::Gender {
-        match self {
-            Self::Eugene | Self::EugeneWarm => crate::speech::Gender::Masculine,
-            Self::Kseniya | Self::XeniaSoft => crate::speech::Gender::Feminine,
         }
     }
 }
@@ -125,9 +117,6 @@ pub struct StationConfig {
     pub quiet_start_hour: u8,
     #[serde(default = "default_quiet_end")]
     pub quiet_end_hour: u8,
-    #[serde(default)]
-    pub mic_gain_db: i8,
-
     /// `true` — проводной DS18B20 стоит на улице; `false` — зонд в помещении,
     /// и уличная температура берётся из ближайшего часа прогноза.
     #[serde(default = "default_true")]
@@ -251,7 +240,6 @@ impl Default for StationConfig {
             quiet_hours_enabled: false,
             quiet_start_hour: 23,
             quiet_end_hour: 7,
-            mic_gain_db: 0,
             outdoor_sensor_installed: true,
             brightness_day_pct: 90,
             brightness_night_pct: 25,
@@ -536,26 +524,6 @@ mod tests {
         assert_eq!(VoiceProfile::EugeneWarm.dir_name(), "voice_2_eugene_warm");
         assert_eq!(VoiceProfile::Kseniya.dir_name(), "voice_3_kseniya");
         assert_eq!(VoiceProfile::XeniaSoft.dir_name(), "voice_4_xenia_soft");
-    }
-
-    #[test]
-    fn voice_profile_genders() {
-        assert_eq!(
-            VoiceProfile::Eugene.gender(),
-            crate::speech::Gender::Masculine
-        );
-        assert_eq!(
-            VoiceProfile::EugeneWarm.gender(),
-            crate::speech::Gender::Masculine
-        );
-        assert_eq!(
-            VoiceProfile::Kseniya.gender(),
-            crate::speech::Gender::Feminine
-        );
-        assert_eq!(
-            VoiceProfile::XeniaSoft.gender(),
-            crate::speech::Gender::Feminine
-        );
     }
 
     #[test]

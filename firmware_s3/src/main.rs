@@ -3,13 +3,13 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+
 use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{select, Either};
@@ -19,21 +19,17 @@ use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::Channel as SyncChannel;
 use embassy_time::{Duration as EmbassyDuration, Instant, Timer};
 use esp_hal::delay::Delay;
-use esp_hal::dma_buffers;
 use esp_hal::gpio::{DriveMode, DriveStrength, Flex, InputConfig, Level, OutputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, Error as I2cError, I2c};
-use esp_hal::i2s::master::{Channels, Config as I2sConfig, DataFormat, I2s, I2sRx};
 use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::rmt::{Channel, PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator};
-use esp_hal::system::Stack as CoreStack;
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
-use esp_hal::uart::{Config as UartConfig, Uart, UartRx, UartTx};
+use esp_hal::uart::{Config as UartConfig, Uart, UartTx};
 use esp_hal::{clock::CpuClock, init, ram, Blocking, Config as HalConfig};
 use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig as WifiStationConfig;
 use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, Interface, WifiController};
-use esp_rtos::embassy::Executor;
 use esp_sync::RawMutex as EspRawMutex;
 use static_cell::StaticCell;
 
@@ -42,389 +38,68 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-static CORE1_EXECUTOR: StaticCell<Executor> = StaticCell::new();
-static CORE1_STACK: StaticCell<CoreStack<{ 32 * 1024 }>> = StaticCell::new();
-
 static LAST_AHT_TEMP: BlockingMutex<EspRawMutex, Cell<f32>> = BlockingMutex::new(Cell::new(0.0));
 static LAST_BMP_TEMP: BlockingMutex<EspRawMutex, Cell<f32>> = BlockingMutex::new(Cell::new(0.0));
 
-fn uart_write_bytes(data: &[u8]) {
-    UART.lock(|uart| {
-        if let Some(tx) = uart.borrow_mut().as_mut() {
-            let mut rest = data;
-            while !rest.is_empty() {
-                match tx.write(rest) {
-                    Ok(0) | Err(_) => break,
-                    Ok(written) => rest = &rest[written..],
-                }
-            }
+struct LogBuffer {
+    bytes: [u8; 512],
+    len: usize,
+}
+
+impl LogBuffer {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 512],
+            len: 0,
         }
-    });
+    }
+}
+
+impl fmt::Write for LogBuffer {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let room = self.bytes.len() - 2 - self.len;
+        let count = text.len().min(room);
+        self.bytes[self.len..self.len + count].copy_from_slice(&text.as_bytes()[..count]);
+        self.len += count;
+        if count == text.len() {
+            Ok(())
+        } else {
+            Err(fmt::Error)
+        }
+    }
+}
+
+extern "C" {
+    fn esp_rom_printf(format: *const u8, ...) -> i32;
 }
 
 fn uart_println(args: fmt::Arguments) {
-    if MIC_MODE.load(Ordering::Relaxed) == MIC_MODE_PCM_DUMP {
-        return;
+    let mut line = LogBuffer::new();
+    let _ = fmt::write(&mut line, args);
+    if line.len < line.bytes.len() - 1 {
+        line.bytes[line.len] = b'\n';
+        line.len += 1;
     }
-    UART.lock(|uart| {
-        if let Some(tx) = uart.borrow_mut().as_mut() {
-            let _ = tx.write_fmt(args);
-            let _ = tx.write_str("\n");
-        }
+    line.bytes[line.len] = 0;
+    UART.lock(|_| unsafe {
+        esp_rom_printf(c"%s".as_ptr(), line.bytes.as_ptr());
     });
 }
 
-fn mic_error_log(args: fmt::Arguments) {
-    let now = Instant::now().as_millis() as u32;
-    let last = MIC_LAST_ERROR_LOG_MS.load(Ordering::Relaxed);
-    if now.wrapping_sub(last) >= 2_000 {
-        MIC_LAST_ERROR_LOG_MS.store(now, Ordering::Relaxed);
-        uart_println(args);
-    }
-}
-
-fn wake_probe_log(raw: f32, rms: f32, vad: bool) {
-    let now = Instant::now().as_millis() as u32;
-    let last = MIC_LAST_WAKE_LOG_MS.load(Ordering::Relaxed);
-    if now.wrapping_sub(last) >= 200 {
-        MIC_LAST_WAKE_LOG_MS.store(now, Ordering::Relaxed);
-        uart_println(format_args!(
-            "wake: raw={:.2} rms={:.0} vad={}",
-            raw, rms, vad
-        ));
-    }
-}
-
-/// Serial console command handler: `r` — recognition, `p` — PCM dump,
-/// `l` — verbose logs. Polled outside the audio hot path.
-#[embassy_executor::task]
-async fn mode_task(mut rx: UartRx<'static, Blocking>) {
-    let mut buffer = [0u8; 1];
-    loop {
-        if rx.read_ready() {
-            if let Ok(1) = rx.read(&mut buffer) {
-                let mode = match buffer[0] {
-                    b'r' | b'R' => MIC_MODE_RECOGNITION,
-                    b'p' | b'P' => MIC_MODE_PCM_DUMP,
-                    b'l' | b'L' => MIC_MODE_LOG_VERBOSE,
-                    _ => {
-                        Timer::after(EmbassyDuration::from_millis(20)).await;
-                        continue;
-                    }
-                };
-                MIC_MODE.store(mode, Ordering::Relaxed);
-                if mode == MIC_MODE_PCM_DUMP {
-                    PCM_SEQ.store(0, Ordering::Relaxed);
-                }
-                let confirmation: &[u8] = match mode {
-                    MIC_MODE_RECOGNITION => b"mic: mode=0\n",
-                    MIC_MODE_PCM_DUMP => b"mic: mode=1\n",
-                    _ => b"mic: mode=2\n",
-                };
-                uart_write_bytes(confirmation);
-            }
-        }
-        Timer::after(EmbassyDuration::from_millis(20)).await;
-    }
-}
-
-/// Continuous I2S capture and DSP/neural pipeline.
-///
-/// I2S BCLK/WS never stop: the circular DMA is drained on `Core 1`, the INMP441
-/// DC bias is removed by a one-pole high-pass filter, and every 20 ms block is
-/// fed directly to the wake/command pipeline. `Core 0` keeps UART, sensors and
-/// Wi-Fi/network work so audio processing cannot delay them.
-#[embassy_executor::task]
-async fn mic_task(
-    mut mic_rx: I2sRx<'static, Blocking>,
-    rx_buffer: &'static mut [u8; MIC_RX_BYTES],
-) {
-    let mut pipeline = Box::new(kws::VoicePipeline::new(MIC_GAIN_DB));
-    pipeline.set_wake_stride(3);
-    let mut pop_buffer = alloc::vec![0u8; MIC_POP_CHUNK];
-    let mut pending = alloc::vec![0u8; MIC_POP_CHUNK + 8];
-    let mut pending_len = 0usize;
-    let mut mono = [0i16; 320];
-    let mut capture = [0i16; 320];
-    let mut filled = 0usize;
-    let mut dc = 0.0f32;
-    let mut dc_initialized = false;
-    let mut last_block_start: Option<Instant> = None;
-
-    loop {
-        let mut transfer = match mic_rx.read_dma_circular(&mut *rx_buffer) {
-            Ok(transfer) => transfer,
-            Err(error) => {
-                pending_len = 0;
-                filled = 0;
-                dc_initialized = false;
-                MIC_DMA_ERR.fetch_add(1, Ordering::Relaxed);
-                mic_error_log(format_args!("mic: dma start error: {:?}", error));
-                Timer::after(EmbassyDuration::from_millis(100)).await;
-                continue;
-            }
-        };
-
-        loop {
-            let available = match transfer.available() {
-                Ok(0) => {
-                    Timer::after(EmbassyDuration::from_micros(500)).await;
-                    continue;
-                }
-                Ok(available) => available,
-                Err(error) => {
-                    pending_len = 0;
-                    filled = 0;
-                    dc_initialized = false;
-                    MIC_DMA_ERR.fetch_add(1, Ordering::Relaxed);
-                    mic_error_log(format_args!("mic: dma available error: {:?}", error));
-                    break;
-                }
-            };
-            if available + 1_024 >= MIC_RX_BYTES {
-                MIC_DMA_NEAR_FULL.fetch_add(1, Ordering::Relaxed);
-                mic_error_log(format_args!(
-                    "mic: dma near full available={} / {}",
-                    available, MIC_RX_BYTES
-                ));
-            }
-            let want = available.min(MIC_POP_CHUNK);
-            let count = match transfer.pop(&mut pop_buffer[..want]) {
-                Ok(count) => count,
-                Err(error) => {
-                    pending_len = 0;
-                    filled = 0;
-                    dc_initialized = false;
-                    MIC_DMA_ERR.fetch_add(1, Ordering::Relaxed);
-                    mic_error_log(format_args!("mic: dma pop error: {:?}", error));
-                    break;
-                }
-            };
-            MIC_POPS.fetch_add(1, Ordering::Relaxed);
-
-            if pending_len + count > pending.len() {
-                uart_println(format_args!(
-                    "mic: pending overflow ({} + {} > {})",
-                    pending_len,
-                    count,
-                    pending.len()
-                ));
-                pending_len = 0;
-                continue;
-            }
-            pending[pending_len..pending_len + count].copy_from_slice(&pop_buffer[..count]);
-            pending_len += count;
-            let complete = pending_len & !7;
-            for frame in pending[..complete].chunks_exact(8) {
-                let left =
-                    i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> MIC_SHIFT;
-                let right =
-                    i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) >> MIC_SHIFT;
-                let _ = right;
-                let raw = left as f32;
-                if dc_initialized {
-                    dc += (raw - dc) * MIC_DC_ALPHA;
-                } else {
-                    dc = raw;
-                    dc_initialized = true;
-                }
-                let centered = raw - dc;
-                if !(-32_768.0..=32_767.0).contains(&centered) {
-                    MIC_CLIP_SAMPLES.fetch_add(1, Ordering::Relaxed);
-                }
-                MIC_PEAK_BITS.fetch_max(centered.abs().to_bits(), Ordering::Relaxed);
-                mono[filled] = centered.clamp(-32_768.0, 32_767.0) as i16;
-                capture[filled] = mono[filled];
-                filled += 1;
-                if filled == mono.len() {
-                    MIC_DC_BITS.store(dc.to_bits(), Ordering::Relaxed);
-                    let block_start = Instant::now();
-                    if let Some(previous) = last_block_start {
-                        let gap = block_start.duration_since(previous).as_micros() as u32;
-                        VOICE_BLOCK_GAP_US_MAX.fetch_max(gap, Ordering::Relaxed);
-                    }
-                    last_block_start = Some(block_start);
-                    let mut sum = 0i64;
-                    for &sample in &mono {
-                        sum += sample as i64;
-                    }
-                    let mean = (sum / mono.len() as i64) as i32;
-                    let mut sum_squared = 0i64;
-                    for &sample in &mono {
-                        let deviation = sample as i32 - mean;
-                        sum_squared += (deviation * deviation) as i64;
-                    }
-                    let rms = libm::sqrtf(sum_squared as f32 / mono.len() as f32);
-                    MIC_RMS_BITS.store(rms.to_bits(), Ordering::Relaxed);
-
-                    if MIC_MODE.load(Ordering::Relaxed) == MIC_MODE_PCM_DUMP {
-                        let sequence = PCM_SEQ.fetch_add(1, Ordering::Relaxed);
-                        let mut packet = [0u8; 10 + 640];
-                        packet[..4].copy_from_slice(b"PCMB");
-                        packet[4..8].copy_from_slice(&sequence.to_le_bytes());
-                        packet[8..10].copy_from_slice(&(640u16).to_le_bytes());
-                        for (index, sample) in capture.iter().enumerate() {
-                            let offset = 10 + index * 2;
-                            packet[offset..offset + 2].copy_from_slice(&sample.to_le_bytes());
-                        }
-                        uart_write_bytes(&packet);
-                    }
-
-                    let process_start = Instant::now();
-                    let events = if MIC_MODE.load(Ordering::Relaxed) == MIC_MODE_PCM_DUMP {
-                        Default::default()
-                    } else {
-                        pipeline.process(&mono)
-                    };
-                    let process_us = process_start.elapsed().as_micros() as u32;
-                    VOICE_PROC_US_SUM.fetch_add(process_us, Ordering::Relaxed);
-                    VOICE_PROC_US_MAX.fetch_max(process_us, Ordering::Relaxed);
-                    let score = pipeline.last_score();
-                    let raw = pipeline.last_raw_score();
-                    let vad = pipeline.vad_active();
-                    VOICE_MAX_SCORE_BITS.fetch_max(score.to_bits(), Ordering::Relaxed);
-                    VOICE_MAX_RAW_BITS.fetch_max(raw.to_bits(), Ordering::Relaxed);
-                    VOICE_VAD.store(vad, Ordering::Relaxed);
-                    VOICE_BLOCKS.fetch_add(1, Ordering::Relaxed);
-                    if !events.wake_word
-                        && pipeline.state() == kws::VoicePipelineState::ListeningWakeWord
-                        && raw >= 0.25
-                    {
-                        wake_probe_log(raw, rms, vad);
-                    }
-                    if events.wake_word {
-                        uart_println(format_args!("WAKE_WORD detected! score={:.2}", score));
-                        let payload = String::from("VOICE_EVENT:{\"event\":\"wake_word\"}");
-                        uart_println(format_args!("{}", payload));
-                        let _ = SENSOR_CHANNEL.try_send(payload);
-                    }
-                    if events.command_ready {
-                        let frames = pipeline.command_len();
-                        let speech = pipeline.command_speech_frames();
-                        let gate = if speech == 0 {
-                            Some(kws::CommandVerdict::NoSpeech)
-                        } else if speech < CMD_MIN_SPEECH_FRAMES || frames < CMD_MIN_WINDOW_FRAMES {
-                            Some(kws::CommandVerdict::TooShort)
-                        } else {
-                            None
-                        };
-                        let classify_start = Instant::now();
-                        let decision = match gate {
-                            Some(verdict) => kws::CommandDecision::rejected(verdict),
-                            None => pipeline.classify_command_decision(),
-                        };
-                        let classify_us = classify_start.elapsed().as_micros() as u32;
-                        if gate.is_none() {
-                            VOICE_CLASSIFY_US_MAX.fetch_max(classify_us, Ordering::Relaxed);
-                        }
-                        uart_println(format_args!(
-                            "cmd: len={} speech={} top1='{}' p={:.3} top2='{}' p={:.3} margin={:.3} verdict={}",
-                            frames,
-                            speech,
-                            decision.top1_label,
-                            decision.top1,
-                            decision.top2_label,
-                            decision.top2,
-                            decision.margin,
-                            decision.verdict.as_str()
-                        ));
-                        let mut payload = String::new();
-                        if let Some((query, confidence)) = decision.accepted() {
-                            uart_println(format_args!(
-                                "VOICE_CMD classified: query='{}' conf={:.2}",
-                                query, confidence
-                            ));
-                            let _ = write!(
-                                payload,
-                                "VOICE_EVENT:{{\"event\":\"command\",\"query\":\"{}\",\"confidence\":{:.3}}}",
-                                query, confidence
-                            );
-                        } else if gate.is_some() {
-                            uart_println(format_args!(
-                                "VOICE_CMD not heard, reason={}",
-                                decision.verdict.as_str()
-                            ));
-                            payload.push_str("VOICE_EVENT:{\"event\":\"not_heard\"}");
-                        } else {
-                            uart_println(format_args!(
-                                "VOICE_CMD not understood, reason={}",
-                                decision.verdict.as_str()
-                            ));
-                            payload.push_str("VOICE_EVENT:{\"event\":\"not_understood\"}");
-                        }
-                        uart_println(format_args!("{}", payload));
-                        let _ = SENSOR_CHANNEL.try_send(payload);
-                        pipeline.reset_to_listening();
-                    }
-                    filled = 0;
-                }
-            }
-
-            if complete > 0 {
-                let remaining = pending_len - complete;
-                pending.copy_within(complete..pending_len, 0);
-                pending_len = remaining;
-            }
-
-            Timer::after(EmbassyDuration::from_micros(100)).await;
-        }
-
-        Timer::after(EmbassyDuration::from_millis(10)).await;
-    }
-}
-
-/// Сдвиг 24-битного сэмпла INMP441 в i16.
-/// >>12 давал потолок −24 dBFS и клиппинг близкой речи.
-/// >>14 → потолок −12 dBFS (запас 4×).
-const MIC_SHIFT: u32 = 14;
-/// Ring: 8 × 4092 = 256 ms of headroom for a ~114 ms CommandNet call.
-const MIC_RX_BYTES: usize = 32_736;
-/// Pop at most 2 × 4092 = 64 ms per iteration.
-const MIC_POP_CHUNK: usize = 8_184;
-const MIC_DC_ALPHA: f32 = 0.001;
-const MIC_MODE_RECOGNITION: u8 = 0;
-const MIC_MODE_PCM_DUMP: u8 = 1;
-const MIC_MODE_LOG_VERBOSE: u8 = 2;
-/// Dual-core is kept compile-checked; Core0 is the safe default.
-const MIC_ON_CORE1: bool = false;
-const UART_BAUD: u32 = 921_600;
+const UART_BAUD: u32 = 115_200;
 
 const AHT20_ADDR: u8 = 0x38;
 const BMP280_ADDR: u8 = 0x77;
 const UDP_PORT: u16 = 4210;
+/// esp-radio uses 0.25 dBm units: 44 × 0.25 = 11 dBm.
+const WIFI_MAX_TX_POWER: i8 = 44;
 
 include!(concat!(env!("OUT_DIR"), "/wifi_networks.rs"));
 
-mod kws;
-
 static WIFI_STATUS: AtomicU8 = AtomicU8::new(0);
 static SENSOR_CHANNEL: SyncChannel<EspRawMutex, String, 4> = SyncChannel::new();
-static VOICE_BLOCKS: AtomicU32 = AtomicU32::new(0);
-static VOICE_MAX_SCORE_BITS: AtomicU32 = AtomicU32::new(0);
-static VOICE_MAX_RAW_BITS: AtomicU32 = AtomicU32::new(0);
-static VOICE_VAD: AtomicBool = AtomicBool::new(false);
-static MIC_RMS_BITS: AtomicU32 = AtomicU32::new(0);
-static MIC_CLIP_SAMPLES: AtomicU32 = AtomicU32::new(0);
-static MIC_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
-static MIC_DC_BITS: AtomicU32 = AtomicU32::new(0);
-static MIC_POPS: AtomicU32 = AtomicU32::new(0);
-static MIC_DMA_NEAR_FULL: AtomicU32 = AtomicU32::new(0);
-static MIC_DMA_ERR: AtomicU32 = AtomicU32::new(0);
-static MIC_LAST_ERROR_LOG_MS: AtomicU32 = AtomicU32::new(0);
-static MIC_LAST_WAKE_LOG_MS: AtomicU32 = AtomicU32::new(0);
 static ONEWIRE_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 static ONEWIRE_FAILURES: AtomicU32 = AtomicU32::new(0);
-static PCM_SEQ: AtomicU32 = AtomicU32::new(0);
-static MIC_MODE: AtomicU8 = AtomicU8::new(MIC_MODE_RECOGNITION);
-static VOICE_PROC_US_SUM: AtomicU32 = AtomicU32::new(0);
-static VOICE_PROC_US_MAX: AtomicU32 = AtomicU32::new(0);
-static VOICE_CLASSIFY_US_MAX: AtomicU32 = AtomicU32::new(0);
-static VOICE_BLOCK_GAP_US_MAX: AtomicU32 = AtomicU32::new(0);
-const CMD_MIN_SPEECH_FRAMES: usize = kws::CMD_MIN_SPEECH_FRAMES;
-const CMD_MIN_WINDOW_FRAMES: usize = kws::CMD_MIN_WINDOW_FRAMES;
-/// `esp-sync 0.2.1` enables `multi_core` for ESP32-S3; its `RawMutex`
-/// disables interrupts on the current core and tracks the core id atomically,
-/// so this UART mutex is safe if `MIC_ON_CORE1` is ever re-enabled.
 static UART: BlockingMutex<EspRawMutex, RefCell<Option<UartTx<'static, Blocking>>>> =
     BlockingMutex::new(RefCell::new(None));
 
@@ -880,17 +555,21 @@ async fn connect_candidates(wifi: &mut WifiController<'_>, stack: Stack<'_>) -> 
     .await
     {
         Some(Ok(access_points)) => {
+            let mut scanned = 0usize;
             for ap in access_points {
+                scanned += 1;
+                let scanned_ssid = ap.ssid.as_str();
+                uart_println(format_args!(
+                    "wifi: ap '{}' rssi={} auth={:?}",
+                    scanned_ssid, ap.signal_strength, ap.auth_method
+                ));
                 for &(ssid, password) in WIFI_NETWORKS {
-                    if valid_network(ssid) && ap.ssid.as_str() == ssid {
-                        uart_println(format_args!(
-                            "wifi: ap '{}' rssi={} auth={:?}",
-                            ssid, ap.signal_strength, ap.auth_method
-                        ));
+                    if valid_network(ssid) && scanned_ssid == ssid {
                         found.push((ssid, password, ap.signal_strength));
                     }
                 }
             }
+            uart_println(format_args!("wifi: scan found {} AP(s)", scanned));
         }
         Some(Err(error)) => uart_println(format_args!("wifi: scan failed: {:?}", error)),
         None => uart_println(format_args!("wifi: scan timed out")),
@@ -944,7 +623,11 @@ async fn wifi_task(mut wifi: WifiController<'static>, stack: Stack<'static>) -> 
     WIFI_STATUS.store(if connected { 1 } else { 2 }, Ordering::Relaxed);
 
     let socket = make_udp_socket(stack);
-    let mut next_reconnect = Instant::now() + EmbassyDuration::from_secs(15);
+    let mut reconnect_delay = 2u64;
+    let mut next_reconnect = Instant::now() + EmbassyDuration::from_secs(reconnect_delay);
+    if !connected {
+        reconnect_delay = (reconnect_delay * 2).min(15);
+    }
 
     loop {
         if !wifi.is_connected() || !stack.is_config_up() {
@@ -952,7 +635,13 @@ async fn wifi_task(mut wifi: WifiController<'static>, stack: Stack<'static>) -> 
                 uart_println(format_args!("wifi: disconnected, reconnecting"));
                 let connected = connect_candidates(&mut wifi, stack).await;
                 WIFI_STATUS.store(if connected { 1 } else { 2 }, Ordering::Relaxed);
-                next_reconnect = Instant::now() + EmbassyDuration::from_secs(15);
+                if connected {
+                    reconnect_delay = 2;
+                }
+                next_reconnect = Instant::now() + EmbassyDuration::from_secs(reconnect_delay);
+                if !connected {
+                    reconnect_delay = (reconnect_delay * 2).min(15);
+                }
             } else {
                 match select(
                     SENSOR_CHANNEL.receive(),
@@ -1004,59 +693,19 @@ async fn main(spawner: Spawner) -> ! {
         UartConfig::default().with_baudrate(UART_BAUD),
     )
     .unwrap()
-    .with_rx(peripherals.GPIO3)
-    .with_tx(peripherals.GPIO1);
-    let (uart_rx, uart_tx) = uart.split();
+    .with_rx(peripherals.GPIO44)
+    .with_tx(peripherals.GPIO43);
+    let (_uart_rx, uart_tx) = uart.split();
     UART.lock(|slot| *slot.borrow_mut() = Some(uart_tx));
 
-    uart_println(format_args!("meteo_firmware_s3: start"));
+    uart_println(format_args!(
+        "meteo_firmware_s3: start reset={:?}",
+        esp_hal::system::reset_reason()
+    ));
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     let software_interrupt = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
-    spawner.spawn(mode_task(uart_rx).unwrap());
-    let (mic_buffer, mic_descriptors, _, _) = dma_buffers!(MIC_RX_BYTES, 0);
-    let i2s = I2s::new(
-        peripherals.I2S0,
-        peripherals.DMA_CH0,
-        I2sConfig::new_tdm_philips()
-            .with_sample_rate(Rate::from_hz(16_000))
-            .with_data_format(DataFormat::Data32Channel32)
-            .with_channels(Channels::STEREO),
-    )
-    .unwrap();
-    let mic_rx = i2s
-        .i2s_rx
-        .with_bclk(peripherals.GPIO41)
-        .with_ws(peripherals.GPIO42)
-        .with_din(peripherals.GPIO2)
-        .build(mic_descriptors);
-    if MIC_ON_CORE1 {
-        esp_rtos::start_second_core(
-            peripherals.CPU_CTRL,
-            software_interrupt.software_interrupt1,
-            CORE1_STACK.init(CoreStack::new()),
-            move || {
-                let executor = CORE1_EXECUTOR.init(Executor::new());
-                executor.run(|spawner| match mic_task(mic_rx, mic_buffer) {
-                    Ok(token) => spawner.spawn(token),
-                    Err(error) => uart_println(format_args!(
-                        "mic: SPAWN FAILED — task arena too small (heap 100 KiB): {:?}",
-                        error
-                    )),
-                });
-            },
-        );
-    } else {
-        match mic_task(mic_rx, mic_buffer) {
-            Ok(token) => spawner.spawn(token),
-            Err(error) => uart_println(format_args!(
-                "mic: SPAWN FAILED — task arena too small (heap 100 KiB): {:?}",
-                error
-            )),
-        }
-    }
-
     let mut sda = Flex::new(peripherals.GPIO4);
     let mut scl = Flex::new(peripherals.GPIO5);
     let od_cfg = OutputConfig::default()
@@ -1186,7 +835,7 @@ async fn main(spawner: Spawner) -> ! {
 
     uart_println(format_args!("wifi: init radio"));
     let mut wifi = WifiController::new(peripherals.WIFI, Default::default()).unwrap();
-    if let Err(error) = wifi.set_max_tx_power(8) {
+    if let Err(error) = wifi.set_max_tx_power(WIFI_MAX_TX_POWER) {
         uart_println(format_args!("wifi: set_max_tx_power failed: {:?}", error));
     }
     uart_println(format_args!("wifi: radio ready"));
@@ -1200,7 +849,6 @@ async fn main(spawner: Spawner) -> ! {
     );
     spawner.spawn(net_task(runner).unwrap());
     spawner.spawn(wifi_task(wifi, stack).unwrap());
-
     let blue_start = Instant::now();
     let mut blue_on = true;
     loop {
@@ -1309,67 +957,32 @@ async fn main(spawner: Spawner) -> ! {
                 && last_pressure.is_some_and(|p| (850.0..=1100.0).contains(&p));
             if valid {
                 let mut payload = String::new();
+                let reset_code = esp_hal::system::reset_reason()
+                    .map(|reason| reason as u8)
+                    .unwrap_or(0);
                 if let Some(outdoor_temp) = last_outdoor {
                     let _ = write!(
                         payload,
-                        r#"SENSOR_JSON:{{"outdoor":{{"temperature_c":{:.1}}},"indoor":{{"temperature_c":{:.1},"relative_humidity_pct":{:.1},"pressure_hpa":{:.1}}}}}"#,
+                        r#"SENSOR_JSON:{{"outdoor":{{"temperature_c":{:.1}}},"indoor":{{"temperature_c":{:.1},"relative_humidity_pct":{:.1},"pressure_hpa":{:.1}}},"reset":{}}}"#,
                         outdoor_temp,
                         last_indoor_temp.unwrap_or(0.0),
                         last_indoor_hum.unwrap_or(0.0),
-                        last_pressure.unwrap_or(0.0)
+                        last_pressure.unwrap_or(0.0),
+                        reset_code
                     );
                 } else {
                     let _ = write!(
                         payload,
-                        r#"SENSOR_JSON:{{"outdoor":null,"indoor":{{"temperature_c":{:.1},"relative_humidity_pct":{:.1},"pressure_hpa":{:.1}}}}}"#,
+                        r#"SENSOR_JSON:{{"outdoor":null,"indoor":{{"temperature_c":{:.1},"relative_humidity_pct":{:.1},"pressure_hpa":{:.1}}},"reset":{}}}"#,
                         last_indoor_temp.unwrap_or(0.0),
                         last_indoor_hum.unwrap_or(0.0),
-                        last_pressure.unwrap_or(0.0)
+                        last_pressure.unwrap_or(0.0),
+                        reset_code
                     );
                 }
                 uart_println(format_args!("{}", payload));
                 let _ = SENSOR_CHANNEL.try_send(payload);
             }
-
-            let blocks = VOICE_BLOCKS.swap(0, Ordering::Relaxed);
-            let process_sum = VOICE_PROC_US_SUM.swap(0, Ordering::Relaxed);
-            let process_max = VOICE_PROC_US_MAX.swap(0, Ordering::Relaxed);
-            let gap_max = VOICE_BLOCK_GAP_US_MAX.swap(0, Ordering::Relaxed);
-            let max_score = f32::from_bits(VOICE_MAX_SCORE_BITS.swap(0, Ordering::Relaxed));
-            let max_raw = f32::from_bits(VOICE_MAX_RAW_BITS.swap(0, Ordering::Relaxed));
-            let vad = VOICE_VAD.load(Ordering::Relaxed);
-            let rms = f32::from_bits(MIC_RMS_BITS.load(Ordering::Relaxed));
-            let peak = f32::from_bits(MIC_PEAK_BITS.swap(0, Ordering::Relaxed));
-            let dc = f32::from_bits(MIC_DC_BITS.load(Ordering::Relaxed));
-            let clip_samples = MIC_CLIP_SAMPLES.swap(0, Ordering::Relaxed);
-            let clip_pct = if blocks > 0 {
-                clip_samples as f32 * 100.0 / (blocks as f32 * 320.0)
-            } else {
-                0.0
-            };
-            let pops = MIC_POPS.swap(0, Ordering::Relaxed);
-            let near_full = MIC_DMA_NEAR_FULL.swap(0, Ordering::Relaxed);
-            let dma_err = MIC_DMA_ERR.swap(0, Ordering::Relaxed);
-            let classify_us = VOICE_CLASSIFY_US_MAX.swap(0, Ordering::Relaxed);
-            let process_avg = process_sum.checked_div(blocks).unwrap_or(0);
-            uart_println(format_args!(
-                "mic: blocks={} avg_us={} max_us={} gap_max_us={} pops={} near_full={} dma_err={} rms={:.0} clip_pct={:.2} peak={:.0} dc={:.1} max_score={:.2} max_raw={:.2} classify_us={} vad={}",
-                blocks,
-                process_avg,
-                process_max,
-                gap_max,
-                pops,
-                near_full,
-                dma_err,
-                rms,
-                clip_pct,
-                peak,
-                dc,
-                max_score,
-                max_raw,
-                classify_us,
-                vad
-            ));
         }
 
         // DS18B20, фаза А: запуск фонового преобразования (~2 мс).
@@ -1411,7 +1024,6 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
 
-        // Yield so the microphone DMA task can drain the circular buffer.
         Timer::after(EmbassyDuration::from_millis(1)).await;
     }
 }

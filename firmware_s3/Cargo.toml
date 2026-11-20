@@ -19,7 +19,6 @@ embassy-sync = "0.8.0"
 embassy-futures = "0.1.2"
 static_cell = "2.1.0"
 esp-sync = "0.2.1"
-libm = "0.2"
 
 [build-dependencies]
 serde_json = "1.0"

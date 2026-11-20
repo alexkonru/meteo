@@ -1216,7 +1216,7 @@ pub struct SettingsScreenView {
     pub live_weather_animations: bool,
     pub animation_mode: crate::config::AnimationMode,
     pub animation_speed_pct: u8,
-    pub enabled_screens: Vec<crate::voice_cmd::ScreenId>,
+    pub enabled_screens: Vec<crate::screen::ScreenId>,
 }
 
 impl SettingsScreenView {
@@ -1273,7 +1273,7 @@ impl SettingsScreenView {
 /// Единое состояние UI станции для всех экранов.
 #[derive(Debug, Clone, Serialize)]
 pub struct StationUiState {
-    pub active_screen: crate::voice_cmd::ScreenId,
+    pub active_screen: crate::screen::ScreenId,
     pub status_bar: StatusBarView,
     pub dashboard: DashboardView,
     pub hourly: HourlyScreenView,
@@ -1321,7 +1321,7 @@ impl StationUiState {
         let settings = SettingsScreenView::from_input(config, ip_or_host, port);
 
         Self {
-            active_screen: crate::voice_cmd::ScreenId::MainHybrid,
+            active_screen: crate::screen::ScreenId::MainHybrid,
             status_bar,
             dashboard,
             hourly,
@@ -2221,7 +2221,7 @@ mod tests {
             "192.168.1.50",
             8080,
         );
-        assert_eq!(state.active_screen, crate::voice_cmd::ScreenId::MainHybrid);
+        assert_eq!(state.active_screen, crate::screen::ScreenId::MainHybrid);
         assert_eq!(state.status_bar.local_time_hhmm, Some((12, 30)));
         assert_eq!(state.settings.location_name, "Пермь");
     }
