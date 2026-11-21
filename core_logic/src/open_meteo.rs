@@ -3,10 +3,11 @@
 //! Requests are expected to use `timeformat=unixtime`; the payload is parsed
 //! without performing any network I/O.
 
+use crate::prelude::*;
 use crate::{DailyForecast, ForecastSnapshot, HourlyForecast, ValidationError};
 use chrono::{DateTime, Duration, Utc};
+use core::fmt;
 use serde::Deserialize;
-use std::fmt;
 
 const SECONDS_PER_HOUR: i64 = 3_600;
 
@@ -41,6 +42,7 @@ impl fmt::Display for ForecastParseError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ForecastParseError {}
 
 impl From<serde_json::Error> for ForecastParseError {
@@ -167,6 +169,28 @@ pub fn parse_forecast(
     };
     snapshot.validate()?;
     Ok(snapshot)
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAirQuality {
+    #[serde(default)]
+    current: Option<RawAirQualityCurrent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAirQualityCurrent {
+    #[serde(default)]
+    european_aqi: Option<f64>,
+}
+
+pub fn parse_european_aqi(payload: &[u8]) -> Option<u16> {
+    let raw: RawAirQuality = serde_json::from_slice(payload).ok()?;
+    let value = raw.current?.european_aqi?;
+    if value.is_finite() && (0.0..=u16::MAX as f64).contains(&value) {
+        Some(value as u16)
+    } else {
+        None
+    }
 }
 
 fn convert_hourly(raw: &RawHourly) -> Result<Vec<HourlyForecast>, ForecastParseError> {
@@ -680,6 +704,23 @@ mod tests {
             ForecastFreshness::Fresh {
                 age: Duration::zero()
             }
+        );
+    }
+
+    #[test]
+    fn parses_european_aqi() {
+        assert_eq!(
+            parse_european_aqi(br#"{"current":{"european_aqi":42}}"#),
+            Some(42)
+        );
+        assert_eq!(
+            parse_european_aqi(br#"{"current":{"european_aqi":42.7}}"#),
+            Some(42)
+        );
+        assert_eq!(parse_european_aqi(br#"{"current":null}"#), None);
+        assert_eq!(
+            parse_european_aqi(br#"{"current":{"european_aqi":70000}}"#),
+            None
         );
     }
 }

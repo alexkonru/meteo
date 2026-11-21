@@ -7,7 +7,7 @@ edition.workspace = true
 core_logic.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 rand.workspace = true
 urlencoding.workspace = true
 # Генерация матричных QR-кодов для экрана настроек и веб-портала

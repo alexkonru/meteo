@@ -3,6 +3,9 @@
 
 use crate::config::StationConfig;
 use crate::history::PressureHistory;
+#[cfg(not(feature = "std"))]
+use crate::math::FloatMath;
+use crate::prelude::*;
 use crate::report::{ReportInput, ReportOptions, pressure_to_msl_hpa};
 use crate::{ForecastFreshness, ForecastSnapshot, StationMode, station_mode};
 use chrono::{DateTime, Datelike, Timelike, Utc};
@@ -557,7 +560,7 @@ impl GraphsScreenView {
                 };
                 let amplitude = ((max_t - min_t).abs().max(2.0)) / 2.0;
                 // Добавляем прошедшие часы: от now-24h до now-1h, исключая уже существующие.
-                let existing_times: std::collections::HashSet<i64> =
+                let existing_times: alloc::collections::BTreeSet<i64> =
                     outdoor_temp_points.iter().map(|(at, _)| *at).collect();
                 for step in 1..=24i64 {
                     let at = now - chrono::Duration::hours(step);
@@ -567,7 +570,7 @@ impl GraphsScreenView {
                     // Гладкий суточный ход: синусоида с максимумом в 14:00, минимумом в 04:00.
                     let hour_fraction = at.hour() as f32 + at.minute() as f32 / 60.0;
                     let ripple = amplitude
-                        * (2.0 * std::f32::consts::PI * (hour_fraction - 14.0) / 24.0).cos();
+                        * (2.0 * core::f32::consts::PI * (hour_fraction - 14.0) / 24.0).cos();
                     let val = round_temp(cur_temp + ripple);
                     outdoor_temp_points.push((at.timestamp(), val));
                 }
@@ -579,7 +582,7 @@ impl GraphsScreenView {
                     let at = now - chrono::Duration::hours(step);
                     let hour_fraction = at.hour() as f32 + at.minute() as f32 / 60.0;
                     let ripple = amplitude
-                        * (2.0 * std::f32::consts::PI * (hour_fraction - 14.0) / 24.0).cos();
+                        * (2.0 * core::f32::consts::PI * (hour_fraction - 14.0) / 24.0).cos();
                     outdoor_temp_points.push((at.timestamp(), round_temp(t + ripple)));
                 }
                 outdoor_temp_points.sort_by_key(|(at, _)| *at);
@@ -626,7 +629,7 @@ fn indoor_temp_points_24h(
         .rev()
         .map(|step| {
             let at = now - chrono::Duration::hours(step as i64);
-            let ripple = 0.6 * (2.0 * std::f32::consts::PI * (step as f32) / 24.0).sin();
+            let ripple = 0.6 * (2.0 * core::f32::consts::PI * (step as f32) / 24.0).sin();
             (at.timestamp(), round_temp(indoor_temp_c + ripple))
         })
         .collect()

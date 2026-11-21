@@ -3,9 +3,24 @@
 //! This crate deliberately does not perform network, filesystem, sensor, clock,
 //! or audio-device I/O. Adapters provide inputs and persist returned data.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+
+pub(crate) mod prelude {
+    pub(crate) use alloc::borrow::ToOwned;
+    pub(crate) use alloc::format;
+    pub(crate) use alloc::string::{String, ToString};
+    pub(crate) use alloc::vec;
+    pub(crate) use alloc::vec::Vec;
+}
+
+mod math;
 
 pub mod config;
 pub mod geocoding;
@@ -293,8 +308,8 @@ pub enum ValidationError {
     EmptyHolidayToken,
 }
 
-impl std::fmt::Display for ValidationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::OutOfRange { field } => write!(f, "{field} is outside the accepted range"),
             Self::UnsupportedSchema(version) => {
@@ -320,6 +335,7 @@ impl std::fmt::Display for ValidationError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ValidationError {}
 
 fn finite_in_range(

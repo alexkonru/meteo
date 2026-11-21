@@ -1,5 +1,6 @@
 //! Парсер ответа Open-Meteo Geocoding API.
 
+use crate::prelude::*;
 use serde::Deserialize;
 
 /// Результат геокодирования: найденный населённый пункт.
@@ -57,8 +58,8 @@ impl PartialEq for GeocodingError {
 
 impl Eq for GeocodingError {}
 
-impl std::fmt::Display for GeocodingError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for GeocodingError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Json(error) => write!(f, "invalid geocoding JSON: {error}"),
             Self::NoResults => f.write_str("no geocoding results found"),
@@ -66,6 +67,7 @@ impl std::fmt::Display for GeocodingError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for GeocodingError {}
 
 impl From<serde_json::Error> for GeocodingError {

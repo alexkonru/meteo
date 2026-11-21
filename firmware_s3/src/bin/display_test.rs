@@ -109,7 +109,7 @@ fn main() -> ! {
     // Дисплей ST7796S (SPI2)
     let mut cs = Output::new(peripherals.GPIO10, Level::High, OutputConfig::default());
     let mut dc = Output::new(peripherals.GPIO9, Level::High, OutputConfig::default());
-    let mut rst = Output::new(peripherals.GPIO18, Level::High, OutputConfig::default());
+    let mut rst = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
     let mut spi_disp = Spi::new(
         peripherals.SPI2,
         SpiConfig::default()

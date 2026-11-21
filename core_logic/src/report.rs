@@ -5,6 +5,9 @@
 //! explicit `HolidayToday` intent.
 
 use crate::history::BarometerTrend;
+#[cfg(not(feature = "std"))]
+use crate::math::FloatMath;
+use crate::prelude::*;
 use crate::speech::{self, Gender, Unit};
 use crate::{
     ForecastFreshness, ForecastSnapshot, HolidayEvent, HourlyForecast, IndoorReading,

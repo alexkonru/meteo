@@ -11,10 +11,10 @@ edition = "2024"
 
 [workspace.dependencies]
 # Сериализация JSON (для Open-Meteo API, кэша и календаря праздников)
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 # Работа с датами и временем
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["serde", "alloc"] }
 # Генерация случайных вариантов фраз (чтобы диктор не повторялся)
 rand = "0.8"
 # Наш собственный крейт ядра

@@ -1,5 +1,6 @@
 //! Short in-memory sensor history used for trends and screen graphs.
 
+use crate::prelude::*;
 use chrono::{DateTime, Duration, Utc};
 
 pub const BAROMETER_WINDOW_HOURS: i64 = 3;

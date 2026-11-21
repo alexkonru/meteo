@@ -1,6 +1,9 @@
 //! Конфигурация станции: местоположение, голосовой профиль, единицы давления,
 //! сеть Wi-Fi, экран, тихие часы, калибровка датчиков и генерация QR-кодов.
 
+#[cfg(not(feature = "std"))]
+use crate::math::FloatMath;
+use crate::prelude::*;
 use crate::report::PressureUnit;
 use crate::screen::ScreenId;
 use serde::{Deserialize, Serialize};
@@ -414,8 +417,8 @@ pub enum ConfigError {
     InvalidAnimationSpeed,
 }
 
-impl std::fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidCoordinates => f.write_str("invalid coordinates"),
             Self::EmptyLocationName => f.write_str("location name is empty"),
@@ -432,6 +435,7 @@ impl std::fmt::Display for ConfigError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ConfigError {}
 
 #[cfg(test)]
