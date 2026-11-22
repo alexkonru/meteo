@@ -178,19 +178,30 @@ struct RawAirQuality {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum EuropeanAqiNumber {
+    Integer(u16),
+    Float(f64),
+}
+
+#[derive(Debug, Deserialize)]
 struct RawAirQualityCurrent {
     #[serde(default)]
-    european_aqi: Option<f64>,
+    european_aqi: Option<EuropeanAqiNumber>,
 }
 
 pub fn parse_european_aqi(payload: &[u8]) -> Option<u16> {
     let raw: RawAirQuality = serde_json::from_slice(payload).ok()?;
-    let value = raw.current?.european_aqi?;
-    if value.is_finite() && (0.0..=u16::MAX as f64).contains(&value) {
-        Some(value as u16)
-    } else {
-        None
-    }
+    let value = match raw.current?.european_aqi? {
+        EuropeanAqiNumber::Integer(value) => value,
+        EuropeanAqiNumber::Float(value)
+            if value.is_finite() && (0.0..=u16::MAX as f64).contains(&value) =>
+        {
+            value as u16
+        }
+        EuropeanAqiNumber::Float(_) => return None,
+    };
+    Some(value)
 }
 
 fn convert_hourly(raw: &RawHourly) -> Result<Vec<HourlyForecast>, ForecastParseError> {
@@ -716,6 +727,14 @@ mod tests {
         assert_eq!(
             parse_european_aqi(br#"{"current":{"european_aqi":42.7}}"#),
             Some(42)
+        );
+        assert_eq!(
+            parse_european_aqi(br#"{"current":{"european_aqi":22}}"#),
+            Some(22)
+        );
+        assert_eq!(
+            parse_european_aqi(br#"{"current":{"european_aqi":22.0}}"#),
+            Some(22)
         );
         assert_eq!(parse_european_aqi(br#"{"current":null}"#), None);
         assert_eq!(

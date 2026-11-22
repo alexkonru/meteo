@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<link rel="icon" href="data:,">
+<title>Настройки метеостанции</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: #0F172A; color: #E2E8F0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 8px; }
+.wrap { max-width: 520px; margin: 0 auto; }
+header { display: flex; align-items: center; gap: 10px; padding: 10px 0 4px; }
+header h1 { font-size: 1.15rem; color: #E2E8F0; margin: 0; flex: 1; }
+.status-pill { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #94A3B8; white-space: nowrap; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; background: #F43F5E; }
+.status-dot.ok { background: #10B981; }
+.section-nav { display: flex; gap: 6px; overflow-x: auto; padding: 6px 0 10px; scrollbar-width: none; -ms-overflow-style: none; }
+.section-nav::-webkit-scrollbar { display: none; }
+.section-nav a { color: #94A3B8; font-size: 11px; font-weight: 700; text-decoration: none; white-space: nowrap; padding: 6px 10px; border: 1px solid #334155; border-radius: 6px; background: #16213E; }
+.section-nav a:hover { color: #E2E8F0; border-color: #38BDF8; }
+.section { margin-bottom: 16px; }
+.section-title { font-size: 11px; font-weight: 700; color: #38BDF8; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 4px; }
+.section-note { font-size: 11px; color: #94A3B8; margin-bottom: 8px; line-height: 1.4; }
+.group { background: #16213E; border: 1px solid #334155; border-radius: 8px; padding: 8px; margin-bottom: 8px; }
+.group label { display: block; font-size: 11px; color: #94A3B8; font-weight: 600; margin-bottom: 4px; }
+.group input, .group select { width: 100%; padding: 6px 8px; background: #0F172A; border: 1px solid #334155; border-radius: 6px; color: #E2E8F0; font-size: 13px; }
+.group input:focus, .group select:focus { border-color: #38BDF8; outline: none; }
+.group input[type=checkbox] { width: auto; accent-color: #38BDF8; }
+.group input[type=range] { padding: 0; accent-color: #38BDF8; }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.hint { font-size: 10px; color: #94A3B8; margin-top: 4px; line-height: 1.35; }
+.ok { color: #10B981; font-size: 12px; margin-bottom: 6px; display: block; }
+.err { color: #F43F5E; font-size: 12px; margin-bottom: 6px; display: none; }
+.sticky-bar { position: sticky; bottom: 0; background: #0F172A; border-top: 1px solid #334155; padding: 10px 0; margin-top: 16px; z-index: 50; }
+.sticky-bar .save-bar { margin: 0; padding: 0 8px 8px; display: flex; gap: 8px; justify-content: center; align-items: center; }
+.sticky-bar .status { font-size: 11px; color: #94A3B8; white-space: nowrap; }
+.btn { width: 100%; padding: 9px; border: none; border-radius: 8px; font-size: 13px; font-weight: 700; cursor: pointer; }
+.btn.small { width: auto; background: #1E293B; color: #E2E8F0; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; font-size: 12px; }
+.btn.small:hover { background: #334155; }
+.btn.save { background: #2563EB; color: #fff; }
+.btn.save:hover { background: #3B82F6; }
+.btn-toggle-pass { background: #1E293B; color: #E2E8F0; border: 1px solid #334155; border-radius: 6px; padding: 2px 8px; font-size: 12px; cursor: pointer; line-height: 1; }
+.btn-delete-wifi { background: #451A23; color: #FCA5A5; border: 1px solid #7F1D1D; border-radius: 6px; padding: 2px 8px; font-size: 14px; cursor: pointer; line-height: 1; }
+.result { padding: 8px; border-bottom: 1px solid #334155; font-size: 12px; cursor: pointer; }
+.result:hover { background: #1E293B; }
+@media (max-width: 560px) { .row2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+<h1>Настройки метеостанции</h1>
+<div class="status-pill"><span class="status-dot" id="linkDot"></span><span id="linkText">Wi-Fi: проверка…</span></div>
+</header>
+
+<div class="ok" id="ok">Все изменения сохранены</div>
+<div class="err" id="err">Есть несохранённые изменения</div>
+
+<div class="section-nav">
+<a href="#sec-location">Местоположение</a>
+<a href="#sec-wifi">Wi-Fi</a>
+<a href="#sec-units">Единицы</a>
+<a href="#sec-sound">Звук</a>
+<a href="#sec-screen">Экран</a>
+<a href="#sec-sensors">Датчики</a>
+<a href="#sec-photos">Фото</a>
+</div>
+
+<form id="cfg">
+<div class="section" id="sec-location">
+<div class="section-title">Местоположение</div>
+<div class="section-note">Отсюда станция берёт прогноз и локальное время.</div>
+<div class="group row2">
+<div><label>Город</label><input type="text" id="f-name" placeholder="Пермь" required><div class="hint">Имя в статус-баре и в озвучке.</div></div>
+<div><label>Часовой пояс (UTC, сек)</label><input type="number" id="f-utc" value="18000" min="-43200" max="43200"><div class="hint">Пермь UTC+5 = 18000.</div></div>
+</div>
+<div class="group row2">
+<div><label>Широта</label><input type="number" id="f-lat" step="any" value="58.0105" required></div>
+<div><label>Долгота</label><input type="number" id="f-lon" step="any" value="56.2502" required></div>
+</div>
+<div class="group row2">
+<div><label>Высота, м</label><input type="number" id="f-alt" value="120" min="-500" max="9000"></div>
+<div style="display:flex;flex-direction:column;justify-content:flex-end;"><button type="button" class="btn small" id="btn-search">Найти город</button></div>
+</div>
+<div class="group">
+<label>Поиск населённого пункта</label>
+<input type="text" id="f-search" placeholder="Введите город…">
+<div id="search-results"></div>
+<div class="hint">Поиск идёт прямо из браузера телефона через Open-Meteo. Выберите результат, чтобы подставить город, координаты и высоту.</div>
+</div>
+</div>
+
+<div class="section" id="sec-wifi">
+<div class="section-title">Wi-Fi 2.4 ГГц</div>
+<div class="section-note">Станция пробует сети по очереди. Сохранённые сети пишутся во Flash.</div>
+<div id="wifi-networks-list"></div>
+<div class="group">
+<button type="button" class="btn small" id="btn-add-wifi">+ Добавить сеть Wi-Fi</button>
+<div class="hint">SSID, пароль, 👁 — показать пароль, ✕ — удалить сеть. Поддерживается до 8 сетей 2.4 ГГц.</div>
+</div>
+</div>
+
+<div class="section" id="sec-units">
+<div class="section-title">Единицы</div>
+<div class="section-note">Влияет на цифры экрана и голосовые сводки.</div>
+<div class="group row2">
+<div><label>Давление</label><select id="f-pressure"><option value="Pascal">Паскали (Па)</option><option value="Hectopascal">Гектопаскали (гПа)</option><option value="Kilopascal">Килопаскали (кПа)</option><option value="MillimetreOfMercury">Мм рт. ст.</option></select><div class="hint">101 320 Па / 1013 гПа / 101.3 кПа / 760 мм рт. ст.</div></div>
+<div><label>Приведение к уровню моря</label><select id="f-qnh"><option value="false">Нет (QFE)</option><option value="true">Да (QNH)</option></select><div class="hint">QNH — как в прогнозе погоды; QFE — давление на высоте станции.</div></div>
+</div>
+<div class="group row2">
+<div><label>Ветер</label><select id="f-wind"><option value="MetresPerSecond">м/с</option><option value="KilometresPerHour">км/ч</option></select></div>
+<div><label>Точность температуры</label><select id="f-detail"><option value="false">Целые градусы</option><option value="true">С десятыми</option></select><div class="hint">+21° или +21.4°.</div></div>
+</div>
+</div>
+
+<div class="section" id="sec-sound">
+<div class="section-title">Звук</div>
+<div class="section-note">Что и как громко произносит станция.</div>
+<div class="group"><label>Голосовой профиль</label><select id="f-voice"><option value="Eugene">Голос 1</option><option value="EugeneWarm">Голос 2</option><option value="Kseniya">Голос 3</option><option value="XeniaSoft">Голос 4</option></select></div>
+<div class="group row2">
+<div><label>Громкость: <b id="val-f-volume">80%</b></label><input type="range" id="f-volume" min="0" max="100" value="80"><div class="hint">Громкость голосовых подсказок.</div></div>
+<div><label>Ограничитель: <b id="val-f-cap">75%</b></label><input type="range" id="f-cap" min="10" max="90" value="75"><div class="hint">Защита динамика от перегруза.</div></div>
+</div>
+</div>
+
+<div class="section" id="sec-screen">
+<div class="section-title">Экран и анимация</div>
+<div class="section-note">Подсветка дисплея и погодные эффекты.</div>
+<div class="group row2">
+<div><label>Яркость день: <b id="val-f-bright-day">90%</b></label><input type="range" id="f-bright-day" min="10" max="100" value="90"></div>
+<div><label>Яркость ночь: <b id="val-f-bright-night">25%</b></label><input type="range" id="f-bright-night" min="1" max="100" value="25"></div>
+</div>
+<div class="group">
+<label>Ночной режим подсветки</label><select id="f-quiet"><option value="false">Выключен</option><option value="true">Включён</option></select>
+<div class="row2" id="quiet-time" style="margin-top:8px;"><div><label>С</label><select id="f-quiet-start"></select></div><div><label>До</label><select id="f-quiet-end"></select></div></div>
+<div class="hint" id="quiet-hint">С 23:00 до 07:00 яркость экрана автоматически снижается до ночной.</div>
+</div>
+<div class="group row2">
+<div><label>Погодные эффекты на экране</label><select id="f-anim"><option value="true">Включены</option><option value="false">Выключены</option></select></div>
+<div><label>Режим анимации</label><select id="f-amode"><option value="Auto">Auto</option><option value="Off">Off</option><option value="Snow">Snow</option><option value="Rain">Rain</option><option value="Clouds">Clouds</option></select></div>
+</div>
+<div class="group row2">
+<div><label>Скорость анимации: <b id="val-f-aspeed">60%</b></label><input type="range" id="f-aspeed" min="10" max="100" value="60"></div>
+<div><label>Смена слайда, сек</label><input type="number" id="f-slideshow" min="3" max="3600" value="15"></div>
+</div>
+</div>
+
+<div class="section" id="sec-sensors">
+<div class="section-title">Датчики</div>
+<div class="section-note">Поправка = эталон − показание датчика.</div>
+<div class="group"><label>Уличный датчик DS18B20 вынесен на улицу</label><select id="f-outdoor-installed"><option value="true">Включён</option><option value="false">Выключен — брать температуру из прогноза</option></select></div>
+<details class="group"><summary style="cursor:pointer;font-size:12px;color:#38BDF8;font-weight:700;">Калибровка датчиков (поправки, по умолчанию 0)</summary>
+<div class="hint" style="margin-top:8px;">Прибавляется к показаниям датчика (поправка = эталон − показание). Если датчики точны, оставьте 0.</div>
+<div class="group row2" style="margin-top:8px;">
+<div><label>Поправка улицы, °C</label><input type="number" id="f-off-out" min="-10" max="10" step="0.1" value="0"></div>
+<div><label>Поправка в доме, °C</label><input type="number" id="f-off-in" min="-10" max="10" step="0.1" value="0"></div>
+</div>
+<div class="group row2">
+<div><label>Поправка влажности, %</label><input type="number" id="f-off-hum" min="-25" max="25" step="0.1" value="0"></div>
+<div><label>Поправка давления, гПа</label><input type="number" id="f-off-pres" min="-50" max="50" step="0.1" value="0"></div>
+</div>
+</details>
+</div>
+
+<div class="section" id="sec-photos">
+<div class="section-title">Фотографии (Слайд-шоу)</div>
+<div class="section-note">Хранятся во внутренней памяти станции (до 12 фото). Автоматически обрезаются под экран 480×292 без искажений.</div>
+<div class="group">
+<label>Загружено: <b id="photo-count">0 / 12</b></label>
+<input type="file" id="f-photo-files" accept="image/*" multiple style="margin-bottom:8px;">
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+<button type="button" class="btn small" id="btn-photo-upload">Загрузить выбранные</button>
+<button type="button" class="btn-delete-wifi" id="btn-photo-clear" style="padding:6px 10px;font-size:12px;">Удалить все</button>
+<span id="photo-progress" class="hint" style="margin:0;"></span>
+</div>
+</div>
+<div id="photo-list"></div>
+</div>
+
+<div class="sticky-bar"><div class="save-bar">
+<div class="status" id="save-status">Все изменения сохранены</div>
+<button type="submit" class="btn save" id="save-btn">Сохранить настройки</button>
+</div></div>
+</form>
+</div>
+
+<script>
+let currentConfig = {};
+let unsaved = false;
+const SCREENS = ['MainHybrid','MainOutdoor','MainIndoor','Hourly','Weekly','GraphPressure','GraphOutdoorTemp','GraphIndoorTemp','Insights','Slideshow','Settings'];
+function $(id){return document.getElementById(id);}
+function markUnsaved(){unsaved=true;$('ok').style.display='none';$('err').style.display='block';$('save-status').textContent='Есть несохранённые изменения';}
+function markSaved(){unsaved=false;$('err').style.display='none';$('ok').style.display='block';$('save-status').textContent='Все изменения сохранены';}
+function markApplied(){unsaved=false;$('err').style.display='none';$('ok').style.display='block';$('ok').textContent='Сохранено и применено';$('save-status').textContent='Сохранено и применено';}
+function setStatus(ok,text){$('linkDot').className='status-dot'+(ok?' ok':'');$('linkText').textContent=text;}
+function num(id,def){const v=parseFloat($(id).value);return Number.isFinite(v)?v:def;}
+function int(id,def){const v=parseInt($(id).value,10);return Number.isFinite(v)?v:def;}
+function populateQuiet(){if($('f-quiet-start').options.length)return;for(let h=0;h<24;h++){const s=(h<10?'0':'')+h+':00';for(const id of ['f-quiet-start','f-quiet-end']){const o=document.createElement('option');o.value=String(h);o.textContent=s;$(id).appendChild(o);}}}
+function updateQuietHint(){const a=$('f-quiet-start').value.padStart(2,'0')+':00';const b=$('f-quiet-end').value.padStart(2,'0')+':00';$('quiet-hint').textContent='С '+a+' до '+b+' яркость экрана автоматически снижается до ночной.';}
+function updateQuiet(){const on=$('f-quiet').value==='true';$('f-quiet-start').disabled=!on;$('f-quiet-end').disabled=!on;$('quiet-time').style.display=on?'':'none';updateQuietHint();}
+function updateSliders(){for(const id of ['f-volume','f-cap','f-bright-day','f-bright-night','f-aspeed'])$('val-'+id).textContent=$(id).value+'%';}
+function renderWifi(){const box=$('wifi-networks-list');box.innerHTML='';const nets=Array.isArray(currentConfig.wifi_networks)?currentConfig.wifi_networks:[];
+nets.forEach((net,i)=>{const row=document.createElement('div');row.className='group';row.style.display='flex';row.style.gap='8px';row.style.alignItems='flex-end';
+const a=document.createElement('div');a.style.flex='1';const al=document.createElement('label');al.textContent='SSID '+(i+1);const ai=document.createElement('input');ai.type='text';ai.className='wifi-ssid';ai.value=net.ssid||'';ai.placeholder='Название сети';a.append(al,ai);
+const b=document.createElement('div');b.style.flex='1';const bl=document.createElement('label');bl.textContent='Пароль '+(i+1);const bw=document.createElement('div');bw.style.display='flex';bw.style.gap='4px';const bi=document.createElement('input');bi.type='password';bi.className='wifi-pass';bi.value=net.password||'';bi.placeholder='Пароль';const eye=document.createElement('button');eye.type='button';eye.className='btn-toggle-pass';eye.textContent='👁';eye.onclick=()=>{const show=bi.type==='password';bi.type=show?'text':'password';eye.textContent=show?'🙈':'👁';};bw.append(bi,eye);b.append(bl,bw);
+const del=document.createElement('button');del.type='button';del.className='btn-delete-wifi';del.textContent='✕';del.onclick=()=>{currentConfig.wifi_networks.splice(i,1);markUnsaved();renderWifi();};
+row.append(a,b,del);box.appendChild(row);});}
+function collectWifi(){const out=[];document.querySelectorAll('#wifi-networks-list .group').forEach(row=>{const s=row.querySelector('.wifi-ssid');const p=row.querySelector('.wifi-pass');if(s&&s.value.trim())out.push({ssid:s.value.trim(),password:p?p.value:''});});return out;}
+async function fetchJson(url, opts, tries = 3) {
+  for (let attempt = 0; attempt < tries; attempt++) {
+    try {
+      const r = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}));
+      const data = await r.json();
+      return { ok: r.ok, status: r.status, data };
+    } catch (e) {
+      if (attempt + 1 >= tries) throw e;
+      await new Promise(res => setTimeout(res, 350));
+    }
+  }
+}
+async function loadStatus(){try{const {data:s}=await fetchJson('/api/status');if(s.wifi_status===1)setStatus(true,'Wi-Fi '+s.ip);else setStatus(false,'Wi-Fi нет · flash');}catch(e){setStatus(false,'Связь недоступна');}}
+async function loadConfig(){try{const {data:c}=await fetchJson('/api/config');currentConfig=c;$('f-name').value=c.location_name||'Пермь';$('f-utc').value=c.utc_offset_seconds??18000;$('f-lat').value=c.latitude??58.0105;$('f-lon').value=c.longitude??56.2502;$('f-alt').value=c.altitude_m??120;renderWifi();$('f-pressure').value=c.pressure_unit||'Hectopascal';$('f-qnh').value=c.pressure_sea_level?'true':'false';$('f-wind').value=c.wind_speed_unit||'MetresPerSecond';$('f-detail').value=c.detailed_temp?'true':'false';$('f-voice').value=c.voice_profile||'Eugene';$('f-volume').value=c.volume_pct??80;$('f-cap').value=c.speaker_max_gain_cap_pct??75;$('f-quiet').value=c.quiet_hours_enabled?'true':'false';populateQuiet();$('f-quiet-start').value=String(c.quiet_start_hour??23);$('f-quiet-end').value=String(c.quiet_end_hour??7);$('f-bright-day').value=c.brightness_day_pct??90;$('f-bright-night').value=c.brightness_night_pct??25;$('f-anim').value=c.live_weather_animations?'true':'false';$('f-amode').value=c.animation_mode||'Auto';$('f-aspeed').value=c.animation_speed_pct??60;$('f-slideshow').value=c.slideshow_interval_sec??15;$('f-outdoor-installed').value=c.outdoor_sensor_installed===false?'false':'true';$('f-off-out').value=c.outdoor_temp_offset_c??0;$('f-off-in').value=c.indoor_temp_offset_c??0;$('f-off-hum').value=c.indoor_humidity_offset_pct??0;$('f-off-pres').value=c.pressure_offset_hpa??0;updateSliders();updateQuiet();markSaved();}catch(e){setStatus(false,'Ошибка загрузки конфига');}}
+async function loadPhotos(){
+  try{
+    const {data:j}=await fetchJson('/api/photos');
+    const items=j.items||[];
+    const max=j.max||12;
+    $('photo-count').textContent=items.length+' / '+max;
+    const box=$('photo-list');
+    box.innerHTML='';
+    if(!items.length){
+      box.innerHTML='<div class="group"><div class="hint">Фотографий пока нет.</div></div>';
+      return;
+    }
+    items.forEach((p,idx)=>{
+      const row=document.createElement('div');
+      row.className='group';
+      row.style.display='flex';
+      row.style.alignItems='center';
+      row.style.gap='8px';
+      const lbl=document.createElement('span');
+      lbl.style.flex='1';
+      lbl.style.fontSize='13px';
+      lbl.style.overflow='hidden';
+      lbl.style.textOverflow='ellipsis';
+      lbl.style.whiteSpace='nowrap';
+      lbl.textContent=(idx+1)+'. '+p.name;
+      const del=document.createElement('button');
+      del.type='button';
+      del.className='btn-delete-wifi';
+      del.textContent='✕';
+      del.onclick=async()=>{
+        await fetch('/api/photos/delete?slot='+p.slot,{method:'POST'});
+        loadPhotos();
+      };
+      row.append(lbl,del);
+      box.appendChild(row);
+    });
+  }catch(e){$('photo-progress').textContent='Ошибка списка фото';}
+}
+
+function fileToRgb565(file){
+  return new Promise((resolve,reject)=>{
+    const url=URL.createObjectURL(file);
+    const img=new Image();
+    img.onload=()=>{
+      URL.revokeObjectURL(url);
+      const W=480,H=292;
+      const c=document.createElement('canvas');
+      c.width=W;c.height=H;
+      const ctx=c.getContext('2d');
+      const scale=Math.max(W/img.width,H/img.height);
+      const sw=W/scale,sh=H/scale;
+      const sx=(img.width-sw)/2,sy=(img.height-sh)/2;
+      ctx.drawImage(img,sx,sy,sw,sh,0,0,W,H);
+      const rgba=ctx.getImageData(0,0,W,H).data;
+      const out=new Uint8Array(W*H*2);
+      for(let i=0,p=0;i<rgba.length;i+=4){
+        const v=((rgba[i]&0xF8)<<8)|((rgba[i+1]&0xFC)<<3)|(rgba[i+2]>>3);
+        out[p++]=(v>>8)&0xFF;
+        out[p++]=v&0xFF;
+      }
+      resolve(out);
+    };
+    img.onerror=()=>{URL.revokeObjectURL(url);reject(new Error('decode'));};
+    img.src=url;
+  });
+}
+
+$('btn-photo-upload').onclick=async()=>{
+  const files=Array.from($('f-photo-files').files||[]);
+  if(!files.length){$('photo-progress').textContent='Сначала выберите фото';return;}
+  $('btn-photo-upload').disabled=true;
+  for(let i=0;i<files.length;i++){
+    const f=files[i];
+    $('photo-progress').textContent='Загрузка '+(i+1)+' из '+files.length+'…';
+    try{
+      const rgb=await fileToRgb565(f);
+      const name=encodeURIComponent(f.name.slice(0,40));
+      const r=await fetch('/api/photos?name='+name,{
+        method:'POST',
+        headers:{'Content-Type':'application/octet-stream'},
+        body:rgb
+      });
+      const j=await r.json();
+      if(!r.ok||!j.ok){
+        $('photo-progress').textContent='Ошибка: '+(j.error||r.status);
+        break;
+      }
+    }catch(e){
+      $('photo-progress').textContent='Ошибка загрузки: '+f.name;
+      break;
+    }
+  }
+  $('f-photo-files').value='';$('btn-photo-upload').disabled=false;
+  $('photo-progress').textContent='Готово';
+  loadPhotos();
+};
+
+$('btn-photo-clear').onclick=async()=>{
+  if(!confirm('Удалить все фотографии?'))return;
+  await fetch('/api/photos/delete?all=1',{method:'POST'});
+  $('photo-progress').textContent='Все фото удалены';
+  loadPhotos();
+};
+
+async function searchCity(){const name=$('f-search').value.trim();if(!name)return;const box=$('search-results');box.innerHTML='<div class="hint">Поиск…</div>';try{const url='https://geocoding-api.open-meteo.com/v1/search?name='+encodeURIComponent(name)+'&count=5&language=ru&format=json';const r=await fetch(url);const j=await r.json();box.innerHTML='';const results=j.results||[];if(!results.length){box.innerHTML='<div class="hint">Ничего не найдено</div>';return;}results.forEach(g=>{const d=document.createElement('div');d.className='result';d.textContent=g.name+(g.admin1?', '+g.admin1:'')+(g.country?', '+g.country:'');d.onclick=()=>{$('f-name').value=g.name;$('f-lat').value=g.latitude;$('f-lon').value=g.longitude;if(g.elevation!=null)$('f-alt').value=Math.round(g.elevation);box.innerHTML='';markUnsaved();};box.appendChild(d);});}catch(e){box.innerHTML='<div class="hint">Ошибка поиска города</div>';}}
+$('btn-search').onclick=searchCity;
+$('btn-add-wifi').onclick=()=>{if(!Array.isArray(currentConfig.wifi_networks))currentConfig.wifi_networks=[];if(currentConfig.wifi_networks.length>=8){alert('Достигнут лимит из 8 сетей');return;}currentConfig.wifi_networks.push({ssid:'',password:''});markUnsaved();renderWifi();};
+for(const id of ['f-quiet','f-anim','f-amode'])$(id).addEventListener('change',()=>{updateQuiet();markUnsaved();});
+for(const id of ['f-quiet-start','f-quiet-end'])$(id).addEventListener('change',()=>{updateQuietHint();markUnsaved();});
+document.querySelectorAll('input[type=range]').forEach(el=>el.addEventListener('input',()=>{updateSliders();markUnsaved();}));
+document.querySelectorAll('#cfg input, #cfg select').forEach(el=>el.addEventListener('change',markUnsaved));
+$('cfg').addEventListener('submit',async e=>{e.preventDefault();const name=$('f-name').value.trim();if(!name){$('save-status').textContent='Укажите город';return;}const networks=collectWifi();const cfg={location_name:name,latitude:num('f-lat',58.0105),longitude:num('f-lon',56.2502),altitude_m:num('f-alt',120),utc_offset_seconds:int('f-utc',18000),wifi_ssid:networks.length?networks[0].ssid:'',wifi_password:networks.length?networks[0].password:'',wifi_networks:networks,pressure_unit:$('f-pressure').value,pressure_sea_level:$('f-qnh').value==='true',wind_speed_unit:$('f-wind').value,detailed_temp:$('f-detail').value==='true',voice_profile:$('f-voice').value,volume_pct:int('f-volume',80),speaker_max_gain_cap_pct:int('f-cap',75),quiet_hours_enabled:$('f-quiet').value==='true',quiet_start_hour:int('f-quiet-start',23),quiet_end_hour:int('f-quiet-end',7),brightness_day_pct:int('f-bright-day',90),brightness_night_pct:int('f-bright-night',25),live_weather_animations:$('f-anim').value==='true',animation_mode:$('f-amode').value,animation_speed_pct:int('f-aspeed',60),slideshow_interval_sec:int('f-slideshow',15),outdoor_temp_offset_c:num('f-off-out',0),indoor_temp_offset_c:num('f-off-in',0),indoor_humidity_offset_pct:num('f-off-hum',0),pressure_offset_hpa:num('f-off-pres',0),outdoor_sensor_installed:$('f-outdoor-installed').value==='true',enabled_screens:SCREENS};
+$('save-status').textContent='Сохранение…';try{const {ok,status,data:j}=await fetchJson('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)},2);if(ok&&j.ok){currentConfig=cfg;markApplied();loadStatus();}else{$('save-status').textContent='Ошибка: '+(j.error||status);}}catch(e){$('save-status').textContent='Сеть недоступна';}});
+(async function initPage() {
+  await loadConfig();
+  await loadStatus();
+  if (typeof loadPhotos === 'function') await loadPhotos();
+})();
+</script>
+</body>
+</html>

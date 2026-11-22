@@ -1,13 +1,16 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::font_data::{
     Font, Glyph, FONT_13_BOLD, FONT_13_REG, FONT_15_REG, FONT_18_BOLD, FONT_44_BOLD, FONT_58_BOLD,
 };
 use chrono::{DateTime, Datelike, Timelike, Utc};
+use core_logic::config::{AnimationMode, StationConfig, VoiceProfile, WindSpeedUnit};
 use core_logic::report::{
     compute_dew_point_c, compute_indoor_apparent_temperature_c, resolve_outdoor_apparent_c,
+    PressureUnit,
 };
 use core_logic::screen::ScreenId as Screen;
 use core_logic::ui_model::indoor_climate_status;
@@ -22,12 +25,12 @@ use esp_hal::time::Rate;
 use esp_hal::Blocking;
 use libm::roundf;
 use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
+use serde::{Deserialize, Serialize};
 
 pub const WIDTH: u16 = 480;
 pub const HEIGHT: u16 = 320;
 const TRANSFER_BYTES: usize = 8 * 1024;
 const SPI_DISP_MHZ: u32 = 40;
-const UTC_OFFSET_SECONDS: i64 = 18_000;
 const HOURLY_SLOTS: usize = 8;
 const DAILY_SLOTS: usize = 7;
 pub const GRAPH_POINTS: usize = 48;
@@ -41,17 +44,17 @@ const GAP: u16 = 8;
 const NAV_ARROW_W: u16 = 28;
 const SPEAKER_X: u16 = CONTENT_X + CONTENT_W - 28;
 const SPEAKER_Y: u16 = 286;
-const QR_X: u16 = 292;
-const QR_Y: u16 = 56;
-const QR_BOX: u16 = 144;
+const PRESSURE_LINE_X: u16 = 32;
+const PRESSURE_LINE_MAX_W: u16 = 388;
+const ANIM_PARTICLES: usize = 10;
 
 const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | ((b as u16) >> 3)
 }
 
-pub const COL_BG: u16 = rgb565(7, 10, 16);
+pub const COL_BG: u16 = rgb565(6, 9, 14);
 pub const COL_BORDER: u16 = rgb565(30, 41, 59);
-pub const COL_CARD: u16 = rgb565(19, 27, 40);
+pub const COL_CARD: u16 = rgb565(17, 24, 36);
 pub const COL_PANEL_EDGE: u16 = rgb565(51, 65, 85);
 pub const COL_TEXT: u16 = rgb565(248, 250, 252);
 pub const COL_SUBTEXT: u16 = rgb565(203, 213, 225);
@@ -61,8 +64,11 @@ pub const COL_AMBER: u16 = rgb565(245, 158, 11);
 pub const COL_GREEN: u16 = rgb565(34, 197, 94);
 pub const COL_RED: u16 = rgb565(244, 63, 94);
 pub const COL_YELLOW: u16 = rgb565(251, 191, 36);
-pub const COL_GRAPH_BG: u16 = rgb565(15, 23, 42);
+pub const COL_GRAPH_BG: u16 = rgb565(13, 19, 32);
 const COL_WHITE: u16 = rgb565(255, 255, 255);
+const COL_ANIM_RAIN: u16 = rgb565(45, 78, 108);
+const COL_ANIM_SNOW: u16 = rgb565(82, 96, 118);
+const COL_ANIM_SOFT: u16 = rgb565(58, 72, 94);
 const COL_QR_DARK: u16 = rgb565(0, 0, 0);
 
 const SPEAKER_20X16: [&str; 16] = [
@@ -98,17 +104,6 @@ const SCREENS: [Screen; 11] = [
     Screen::Settings,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Align {
-    Left,
-    Center,
-    Right,
-}
-
-pub fn screen_index(screen: Screen) -> usize {
-    SCREENS.iter().position(|s| *s == screen).unwrap_or(0)
-}
-
 pub fn screen_title(screen: Screen) -> &'static str {
     match screen {
         Screen::MainHybrid => "Главный",
@@ -125,18 +120,54 @@ pub fn screen_title(screen: Screen) -> &'static str {
     }
 }
 
-fn next_screen(screen: Screen) -> Screen {
-    SCREENS[(screen_index(screen) + 1) % SCREENS.len()]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Center,
+    Right,
 }
 
-fn prev_screen(screen: Screen) -> Screen {
-    SCREENS[(screen_index(screen) + SCREENS.len() - 1) % SCREENS.len()]
+#[derive(Debug, Clone, Copy)]
+struct Rect {
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    color: u16,
+}
+
+const fn rect(x: u16, y: u16, w: u16, h: u16, color: u16) -> Rect {
+    Rect { x, y, w, h, color }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnimEffect {
+    Off,
+    Snow,
+    Rain,
+    Clouds,
+    Stars,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Particle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    size: u8,
+    prev_x: i16,
+    prev_y: i16,
+    prev_bg: u16,
+    drawn: bool,
+    phase: u8,
 }
 
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub screen: Screen,
     pub summary_on: bool,
+    screens: Vec<Screen>,
 }
 
 impl Default for UiState {
@@ -144,6 +175,7 @@ impl Default for UiState {
         Self {
             screen: Screen::MainHybrid,
             summary_on: false,
+            screens: SCREENS.to_vec(),
         }
     }
 }
@@ -153,37 +185,75 @@ pub enum TouchAction {
     None,
     ScreenChanged(Screen),
     SummaryToggled(bool),
+    NextPhoto,
 }
 
 impl UiState {
+    pub fn set_enabled_screens(&mut self, enabled: &[Screen]) {
+        let mut screens: Vec<Screen> = enabled
+            .iter()
+            .copied()
+            .filter(|screen| SCREENS.contains(screen))
+            .collect();
+        screens.dedup();
+        if screens.is_empty() {
+            screens.push(Screen::MainHybrid);
+        }
+        if !screens.contains(&self.screen) {
+            self.screen = screens[0];
+        }
+        self.screens = screens;
+    }
+
+    fn index(&self) -> usize {
+        self.screens
+            .iter()
+            .position(|screen| *screen == self.screen)
+            .unwrap_or(0)
+    }
+
+    fn next_screen(&self) -> Screen {
+        self.screens[(self.index() + 1) % self.screens.len()]
+    }
+
+    fn prev_screen(&self) -> Screen {
+        self.screens[(self.index() + self.screens.len() - 1) % self.screens.len()]
+    }
+
     pub fn handle_touch(&mut self, x: u16, y: u16) -> TouchAction {
         if self.screen == Screen::MainHybrid && x >= WIDTH - 84 && y >= HEIGHT - 68 {
             self.summary_on = !self.summary_on;
             return TouchAction::SummaryToggled(self.summary_on);
         }
         if y >= CONTENT_Y && x < NAV_ARROW_W {
-            self.screen = prev_screen(self.screen);
+            self.screen = self.prev_screen();
             TouchAction::ScreenChanged(self.screen)
         } else if y >= CONTENT_Y && x >= WIDTH - NAV_ARROW_W {
-            self.screen = next_screen(self.screen);
+            self.screen = self.next_screen();
             TouchAction::ScreenChanged(self.screen)
         } else {
+            if self.screen == Screen::Slideshow
+                && y >= CONTENT_Y
+                && (NAV_ARROW_W..WIDTH - NAV_ARROW_W).contains(&x)
+            {
+                return TouchAction::NextPhoto;
+            }
             TouchAction::None
         }
     }
 
     pub fn swipe_next(&mut self) -> TouchAction {
-        self.screen = next_screen(self.screen);
+        self.screen = self.next_screen();
         TouchAction::ScreenChanged(self.screen)
     }
 
     pub fn swipe_previous(&mut self) -> TouchAction {
-        self.screen = prev_screen(self.screen);
+        self.screen = self.prev_screen();
         TouchAction::ScreenChanged(self.screen)
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct HourlyView {
     pub at_unix: u64,
     pub temperature_c: Option<f32>,
@@ -193,7 +263,7 @@ pub struct HourlyView {
     pub weather_code: Option<u8>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct DailyView {
     pub weekday: u8,
     pub day: u8,
@@ -209,7 +279,7 @@ pub struct DailyView {
     pub uv_index_max: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct GraphPoint {
     pub at_unix: u64,
     pub value: f32,
@@ -279,6 +349,9 @@ impl Default for ForecastView {
 }
 
 pub struct UiData<'a> {
+    pub config: &'a StationConfig,
+    pub config_revision: u32,
+    pub current_brightness: u8,
     pub outdoor_c: Option<f32>,
     pub indoor_c: Option<f32>,
     pub indoor_humidity_pct: Option<f32>,
@@ -290,6 +363,8 @@ pub struct UiData<'a> {
     pub wifi_ip: Option<[u8; 4]>,
     pub forecast_loaded: bool,
     pub forecast: ForecastView,
+    pub active_photo_slot: Option<u8>,
+    pub photo_revision: u32,
 }
 
 #[derive(Clone, PartialEq)]
@@ -303,10 +378,46 @@ struct Fields {
     indoor_feels: String,
     indoor_humidity: String,
     climate: String,
+    dew_point: String,
     pressure_label: String,
     trend: String,
     date: String,
     time: String,
+}
+
+impl Fields {
+    fn weather_changed(&self, other: &Self) -> bool {
+        self.outdoor_temp != other.outdoor_temp
+            || self.outdoor_feels != other.outdoor_feels
+            || self.outdoor_humidity != other.outdoor_humidity
+            || self.outdoor_wind != other.outdoor_wind
+            || self.outdoor_precip != other.outdoor_precip
+            || self.indoor_temp != other.indoor_temp
+            || self.indoor_feels != other.indoor_feels
+            || self.indoor_humidity != other.indoor_humidity
+            || self.climate != other.climate
+            || self.pressure_label != other.pressure_label
+            || self.trend != other.trend
+    }
+
+    fn outdoor_sensor_changed(&self, other: &Self) -> bool {
+        self.outdoor_temp != other.outdoor_temp
+            || self.outdoor_feels != other.outdoor_feels
+            || self.outdoor_humidity != other.outdoor_humidity
+            || self.outdoor_precip != other.outdoor_precip
+            || self.pressure_label != other.pressure_label
+            || self.trend != other.trend
+    }
+
+    fn indoor_sensor_changed(&self, other: &Self) -> bool {
+        self.indoor_temp != other.indoor_temp
+            || self.indoor_feels != other.indoor_feels
+            || self.indoor_humidity != other.indoor_humidity
+            || self.climate != other.climate
+            || self.dew_point != other.dew_point
+            || self.pressure_label != other.pressure_label
+            || self.trend != other.trend
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -316,8 +427,13 @@ struct RenderCache {
     wifi_status: u8,
     wifi_ip: Option<[u8; 4]>,
     sync_pending: bool,
+    current_brightness: u8,
+    summary_on: bool,
+    config_revision: u32,
     pressure_history_sig: HistorySignature,
     indoor_temp_history_sig: HistorySignature,
+    active_photo_slot: Option<u8>,
+    photo_revision: u32,
 }
 
 type HistorySignature = (usize, u64, u32);
@@ -329,6 +445,84 @@ fn history_signature(points: &[GraphPoint]) -> HistorySignature {
         last.map(|point| point.at_unix).unwrap_or(0),
         last.map(|point| point.value.to_bits()).unwrap_or(0),
     )
+}
+
+#[derive(Clone, Copy)]
+struct PressureLineLayout {
+    label: &'static str,
+    label_font: &'static Font,
+    value_font: &'static Font,
+    gap: u16,
+    label_w: u16,
+    value_w: u16,
+    trend_w: u16,
+    total: u16,
+}
+
+fn pressure_line_widths(
+    label: &'static str,
+    label_font: &'static Font,
+    value: &str,
+    trend: &str,
+    bold_value: bool,
+    gap: u16,
+) -> PressureLineLayout {
+    let value_font = if bold_value {
+        &FONT_18_BOLD
+    } else {
+        &FONT_15_REG
+    };
+    let label_w = Display::text_width(label_font, label);
+    let value_w = Display::text_width(value_font, value);
+    let trend_w = if trend.is_empty() {
+        0
+    } else {
+        Display::text_width(&FONT_13_BOLD, trend)
+    };
+    let trend_gap = if trend.is_empty() { 0 } else { gap };
+    let total = label_w + gap + value_w + trend_gap + trend_w;
+    PressureLineLayout {
+        label,
+        label_font,
+        value_font,
+        gap,
+        label_w,
+        value_w,
+        trend_w,
+        total,
+    }
+}
+
+fn pressure_line_layout(value: &str, trend: &str) -> PressureLineLayout {
+    let long = pressure_line_widths("Атмосферное давление:", &FONT_15_REG, value, trend, true, 8);
+    if long.total <= PRESSURE_LINE_MAX_W {
+        return long;
+    }
+    let medium = pressure_line_widths(
+        "Атмосферное давление:",
+        &FONT_13_REG,
+        value,
+        trend,
+        true,
+        12,
+    );
+    if medium.total <= PRESSURE_LINE_MAX_W {
+        return medium;
+    }
+    let short = pressure_line_widths("Давление:", &FONT_15_REG, value, trend, true, 8);
+    if short.total <= PRESSURE_LINE_MAX_W {
+        return short;
+    }
+    let mut compact = pressure_line_widths("Давление:", &FONT_13_REG, value, trend, false, 12);
+    if compact.total > PRESSURE_LINE_MAX_W {
+        let trend_gap = if trend.is_empty() { 0 } else { compact.gap };
+        let fixed = compact.label_w + compact.gap + trend_gap;
+        let room = PRESSURE_LINE_MAX_W.saturating_sub(fixed);
+        compact.trend_w = compact.trend_w.min(room / 2);
+        compact.value_w = compact.value_w.min(room - compact.trend_w);
+        compact.total = fixed + compact.value_w + compact.trend_w;
+    }
+    compact
 }
 
 fn fitted_text(text: &str, fonts: &[&Font], w: u16) -> (String, usize) {
@@ -360,8 +554,26 @@ fn fitted_text(text: &str, fonts: &[&Font], w: u16) -> (String, usize) {
     (format!("{}\u{2026}", &text[..end]), last)
 }
 
+fn animation_regions(screen: Screen) -> Option<(Rect, &'static [Rect])> {
+    static MAIN_HYBRID_PROTECTED: [Rect; 3] = [
+        rect(34, 42, 144, 22, 0),
+        rect(36, 66, 192, 54, 0),
+        rect(36, 120, 192, 22, 0),
+    ];
+    static OUTDOOR_PROTECTED: [Rect; 3] = [
+        rect(28, 34, 424, 22, 0),
+        rect(28, 56, 188, 86, 0),
+        rect(218, 56, 234, 90, 0),
+    ];
+    match screen {
+        Screen::MainHybrid => Some((rect(32, 42, 200, 136, COL_CARD), &MAIN_HYBRID_PROTECTED)),
+        Screen::MainOutdoor => Some((rect(28, 34, 424, 122, COL_BG), &OUTDOOR_PROTECTED)),
+        _ => None,
+    }
+}
+
 impl RenderCache {
-    fn from(_ui: &UiState, data: &UiData<'_>) -> Self {
+    fn from(ui: &UiState, data: &UiData<'_>) -> Self {
         let wind_kmh = data.forecast.outdoor_wind_ms.map(|value| value * 3.6);
         let outdoor_feels = data.outdoor_c.map(|temp| {
             resolve_outdoor_apparent_c(
@@ -380,22 +592,35 @@ impl RenderCache {
                 compute_indoor_apparent_temperature_c(temp, humidity, data.pressure_hpa)
             });
         let (trend, _) = pressure_trend(data.pressure_history);
-        let (date, time) = format_local_datetime(data.unix_seconds, data.wifi_status);
+        let (date, time) = format_local_datetime(
+            data.unix_seconds,
+            data.wifi_status,
+            data.config.utc_offset_seconds,
+        );
+        let detailed = data.config.detailed_temp;
+        let dew_point = data
+            .indoor_c
+            .zip(data.indoor_humidity_pct)
+            .map(|(temp, humidity)| compute_dew_point_c(temp, humidity));
         Self {
             fields: Fields {
-                outdoor_temp: fmt_temp(data.outdoor_c),
-                outdoor_feels: format!("Ощущается как {}", fmt_temp(outdoor_feels)),
+                outdoor_temp: fmt_temp_pref(data.outdoor_c, detailed),
+                outdoor_feels: format!("Ощущается как {}", fmt_temp_pref(outdoor_feels, detailed)),
                 outdoor_humidity: fmt_humidity_int(data.forecast.outdoor_humidity_pct),
-                outdoor_wind: fmt_wind(data.forecast.outdoor_wind_ms),
+                outdoor_wind: fmt_wind_pref(
+                    data.forecast.outdoor_wind_ms,
+                    data.config.wind_speed_unit,
+                ),
                 outdoor_precip: fmt_precip(
                     data.forecast.outdoor_precipitation_probability_pct,
                     data.forecast.outdoor_precipitation_mm,
                 ),
-                indoor_temp: fmt_temp(data.indoor_c),
-                indoor_feels: format!("Ощущается как {}", fmt_temp(indoor_feels)),
+                indoor_temp: fmt_temp_pref(data.indoor_c, detailed),
+                indoor_feels: format!("Ощущается как {}", fmt_temp_pref(indoor_feels, detailed)),
                 indoor_humidity: fmt_humidity_int(data.indoor_humidity_pct),
                 climate: indoor_climate_status(data.indoor_c, data.indoor_humidity_pct).into(),
-                pressure_label: format!("{} гПа", fmt_pressure(data.pressure_hpa)),
+                dew_point: fmt_temp_pref(dew_point, detailed),
+                pressure_label: fmt_pressure_pref(data.pressure_hpa, data.config.pressure_unit),
                 trend: trend.into(),
                 date,
                 time,
@@ -405,8 +630,13 @@ impl RenderCache {
             wifi_ip: data.wifi_ip,
             sync_pending: data.wifi_status <= 1
                 && (!data.forecast_loaded || data.unix_seconds.is_none()),
+            current_brightness: data.current_brightness,
+            summary_on: ui.summary_on,
+            config_revision: data.config_revision,
             pressure_history_sig: history_signature(data.pressure_history),
             indoor_temp_history_sig: history_signature(data.indoor_temp_history),
+            active_photo_slot: data.active_photo_slot,
+            photo_revision: data.photo_revision,
         }
     }
 }
@@ -435,7 +665,7 @@ impl Backlight {
         let _ = timer.configure(timer::config::Config {
             duty: timer::config::Duty::Duty10Bit,
             clock_source: timer::LSClockSource::APBClk,
-            frequency: Rate::from_khz(5),
+            frequency: Rate::from_khz(20),
         });
 
         let mut channel = ledc.channel::<LowSpeed>(channel::Number::Channel0, pin);
@@ -461,6 +691,9 @@ pub struct Display {
     transfer: Box<[u8; TRANSFER_BYTES]>,
     cache: Option<RenderCache>,
     current_screen: Option<Screen>,
+    particles: [Particle; ANIM_PARTICLES],
+    anim_effect: AnimEffect,
+    anim_seed: u32,
 }
 
 impl Display {
@@ -493,6 +726,20 @@ impl Display {
             transfer: Box::new([0u8; TRANSFER_BYTES]),
             cache: None,
             current_screen: None,
+            particles: [Particle {
+                x: 0.0,
+                y: 0.0,
+                vx: 0.0,
+                vy: 0.0,
+                size: 1,
+                prev_x: 0,
+                prev_y: 0,
+                prev_bg: COL_BG,
+                drawn: false,
+                phase: 0,
+            }; ANIM_PARTICLES],
+            anim_effect: AnimEffect::Off,
+            anim_seed: 0x1357_9BDF,
         };
 
         display.reset(&mut delay);
@@ -527,7 +774,20 @@ impl Display {
         self.write_cmd_data(0xE8, &[0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33]);
         self.write_cmd_data(0xC1, &[0x06]);
         self.write_cmd_data(0xC2, &[0xA7]);
-        self.write_cmd_data(0xC5, &[0x18]);
+        self.write_cmd_data(0xB1, &[0xA0, 0x11]);
+        self.write_cmd_data(0xC5, &[0x1C]);
+        self.write_cmd_data(
+            0xE0,
+            &[
+                0xF0, 0x09, 0x0B, 0x06, 0x04, 0x15, 0x2F, 0x54, 0x42, 0x3C, 0x17, 0x14, 0x18, 0x1B,
+            ],
+        );
+        self.write_cmd_data(
+            0xE1,
+            &[
+                0xE0, 0x09, 0x0B, 0x06, 0x04, 0x03, 0x2B, 0x43, 0x42, 0x3B, 0x16, 0x14, 0x17, 0x1B,
+            ],
+        );
         self.write_cmd_data(0xF0, &[0x3C]);
         self.write_cmd_data(0xF0, &[0x69]);
         self.write_cmd(0x20);
@@ -604,8 +864,326 @@ impl Display {
         self.fill_band(clipped_w, clipped_h, color);
     }
 
+    fn random_unit(&mut self) -> f32 {
+        self.anim_seed = self
+            .anim_seed
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        ((self.anim_seed >> 8) as f32) / 0x00FF_FFFF as f32
+    }
+
+    fn random_range(&mut self, min: f32, max: f32) -> f32 {
+        min + self.random_unit() * (max - min)
+    }
+
+    fn reset_animation(&mut self) {
+        for particle in &mut self.particles {
+            particle.drawn = false;
+            particle.prev_x = 0;
+            particle.prev_y = 0;
+            particle.prev_bg = COL_BG;
+        }
+        self.anim_effect = AnimEffect::Off;
+    }
+
+    fn choose_effect(
+        config: &StationConfig,
+        weather_code: Option<u8>,
+        outdoor_c: Option<f32>,
+    ) -> AnimEffect {
+        if !config.live_weather_animations || config.animation_mode == AnimationMode::Off {
+            return AnimEffect::Off;
+        }
+        match config.animation_mode {
+            AnimationMode::Snow => AnimEffect::Snow,
+            AnimationMode::Rain => AnimEffect::Rain,
+            AnimationMode::Clouds => AnimEffect::Clouds,
+            AnimationMode::Off => AnimEffect::Off,
+            AnimationMode::Auto => {
+                if matches!(weather_code, Some(71..=77 | 85 | 86))
+                    || outdoor_c.is_some_and(|value| value < 0.0)
+                {
+                    AnimEffect::Snow
+                } else if matches!(weather_code, Some(51..=67 | 80..=82 | 95..=99)) {
+                    AnimEffect::Rain
+                } else if matches!(weather_code, Some(1..=3)) {
+                    AnimEffect::Clouds
+                } else {
+                    AnimEffect::Stars
+                }
+            }
+        }
+    }
+
+    fn particle_extent(effect: AnimEffect, size: u8) -> (u16, u16) {
+        match effect {
+            AnimEffect::Rain => (3, size as u16),
+            AnimEffect::Off => (1, 1),
+            _ => (size as u16, size as u16),
+        }
+    }
+
+    fn pixel_allowed(px: i32, py: i32, zone: Rect, protected: &[Rect]) -> bool {
+        if px < zone.x as i32
+            || py < zone.y as i32
+            || px >= zone.x as i32 + zone.w as i32
+            || py >= zone.y as i32 + zone.h as i32
+        {
+            return false;
+        }
+        !protected.iter().any(|area| {
+            px >= area.x as i32
+                && px < area.x as i32 + area.w as i32
+                && py >= area.y as i32
+                && py < area.y as i32 + area.h as i32
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_particle_masked(
+        &mut self,
+        effect: AnimEffect,
+        x: i16,
+        y: i16,
+        size: u8,
+        color: u16,
+        zone: Rect,
+        protected: &[Rect],
+    ) -> bool {
+        let mut drawn = false;
+        match effect {
+            AnimEffect::Rain => {
+                for step in 0..size as u16 {
+                    let px = x as i32 + 2 - (step / 3) as i32;
+                    let py = y as i32 + step as i32;
+                    if Self::pixel_allowed(px, py, zone, protected) {
+                        self.fill_rect(px as u16, py as u16, 1, 1, color);
+                        drawn = true;
+                    }
+                }
+            }
+            AnimEffect::Off => {}
+            _ => {
+                for dy in 0..size as u16 {
+                    for dx in 0..size as u16 {
+                        let px = x as i32 + dx as i32;
+                        let py = y as i32 + dy as i32;
+                        if Self::pixel_allowed(px, py, zone, protected) {
+                            self.fill_rect(px as u16, py as u16, 1, 1, color);
+                            drawn = true;
+                        }
+                    }
+                }
+            }
+        }
+        drawn
+    }
+
+    fn spawn_particle(&mut self, effect: AnimEffect, zone: Rect, initial: bool) -> Particle {
+        let (size, vx, vy) = match effect {
+            AnimEffect::Snow => (
+                if self.random_unit() < 0.5 { 2 } else { 3 },
+                self.random_range(-0.2, 0.2),
+                self.random_range(0.25, 0.6),
+            ),
+            AnimEffect::Rain => (
+                5 + (self.random_unit() * 3.0) as u8,
+                self.random_range(-0.35, -0.15),
+                self.random_range(1.4, 2.4),
+            ),
+            AnimEffect::Clouds => (
+                if self.random_unit() < 0.5 { 1 } else { 2 },
+                self.random_range(0.06, 0.18),
+                self.random_range(-0.02, 0.02),
+            ),
+            AnimEffect::Stars => (if self.random_unit() < 0.7 { 1 } else { 2 }, 0.0, 0.0),
+            AnimEffect::Off => (1, 0.0, 0.0),
+        };
+        let (extent_w, extent_h) = Self::particle_extent(effect, size);
+        let min_x = zone.x as f32 + 1.0;
+        let max_x = (zone.x + zone.w) as f32 - extent_w as f32 - 1.0;
+        let min_y = zone.y as f32 + 1.0;
+        let max_y = (zone.y + zone.h) as f32 - extent_h as f32 - 1.0;
+        let x = self.random_range(min_x, max_x.max(min_x));
+        let y = if initial {
+            self.random_range(min_y, max_y.max(min_y))
+        } else {
+            min_y
+        };
+        Particle {
+            x,
+            y,
+            vx,
+            vy,
+            size,
+            prev_x: 0,
+            prev_y: 0,
+            prev_bg: zone.color,
+            drawn: false,
+            phase: (self.random_unit() * 255.0) as u8,
+        }
+    }
+
+    fn erase_particles(&mut self, effect: AnimEffect, zone: Rect, protected: &[Rect]) {
+        for index in 0..self.particles.len() {
+            let mut particle = self.particles[index];
+            if !particle.drawn {
+                continue;
+            }
+            self.draw_particle_masked(
+                effect,
+                particle.prev_x,
+                particle.prev_y,
+                particle.size,
+                particle.prev_bg,
+                zone,
+                protected,
+            );
+            particle.drawn = false;
+            self.particles[index] = particle;
+        }
+    }
+
+    pub fn step_animation(
+        &mut self,
+        screen: Screen,
+        config: &StationConfig,
+        weather_code: Option<u8>,
+        outdoor_c: Option<f32>,
+    ) {
+        let Some((zone, protected)) = animation_regions(screen) else {
+            self.reset_animation();
+            return;
+        };
+        let effect = Self::choose_effect(config, weather_code, outdoor_c);
+        if effect != self.anim_effect {
+            self.erase_particles(self.anim_effect, zone, protected);
+            self.anim_effect = effect;
+            for index in 0..self.particles.len() {
+                self.particles[index] = self.spawn_particle(effect, zone, true);
+            }
+        }
+        if effect == AnimEffect::Off {
+            return;
+        }
+        let speed = (config.animation_speed_pct as f32 / 60.0).max(0.1);
+        for index in 0..self.particles.len() {
+            let mut particle = self.particles[index];
+            if particle.drawn {
+                self.draw_particle_masked(
+                    effect,
+                    particle.prev_x,
+                    particle.prev_y,
+                    particle.size,
+                    particle.prev_bg,
+                    zone,
+                    protected,
+                );
+                particle.drawn = false;
+            }
+            particle.phase = particle.phase.wrapping_add(1);
+            match effect {
+                AnimEffect::Snow => {
+                    particle.x += particle.vx * speed;
+                    particle.y += particle.vy * speed;
+                    particle.x += libm::sinf(particle.phase as f32 * 0.17) * 0.15;
+                }
+                AnimEffect::Rain => {
+                    particle.x += particle.vx * speed;
+                    particle.y += particle.vy * speed;
+                }
+                AnimEffect::Clouds => {
+                    particle.x += particle.vx * speed;
+                    particle.y += particle.vy * speed;
+                }
+                AnimEffect::Stars | AnimEffect::Off => {}
+            }
+            let (extent_w, extent_h) = Self::particle_extent(effect, particle.size);
+            let min_x = zone.x as f32;
+            let max_x = (zone.x + zone.w) as f32 - extent_w as f32;
+            let min_y = zone.y as f32;
+            let max_y = (zone.y + zone.h) as f32 - extent_h as f32;
+            if particle.x < min_x || particle.x > max_x || particle.y < min_y || particle.y > max_y
+            {
+                particle = self.spawn_particle(effect, zone, false);
+            }
+            let px = libm::roundf(particle.x) as i16;
+            let py = libm::roundf(particle.y) as i16;
+            let color = match effect {
+                AnimEffect::Rain => COL_ANIM_RAIN,
+                AnimEffect::Snow => COL_ANIM_SNOW,
+                AnimEffect::Clouds | AnimEffect::Stars => COL_ANIM_SOFT,
+                AnimEffect::Off => COL_BG,
+            };
+            let visible = effect != AnimEffect::Stars || particle.phase % 12 < 7;
+            if visible
+                && self.draw_particle_masked(effect, px, py, particle.size, color, zone, protected)
+            {
+                particle.prev_x = px;
+                particle.prev_y = py;
+                particle.prev_bg = zone.color;
+                particle.drawn = true;
+            }
+            self.particles[index] = particle;
+        }
+    }
+
     fn clear_viewport(&mut self) {
         self.fill_rect(0, 28, WIDTH, HEIGHT - 28, COL_BG);
+    }
+
+    fn prepare_screen(&mut self, screen: Screen) {
+        match screen {
+            Screen::Insights | Screen::Slideshow | Screen::Settings => {
+                self.clear_viewport();
+                return;
+            }
+            _ => {}
+        }
+        self.fill_rect(0, 28, WIDTH, CONTENT_Y - 28, COL_BG);
+        self.fill_rect(0, 36, CONTENT_X, HEIGHT - 36, COL_BG);
+        self.fill_rect(
+            CONTENT_X + CONTENT_W,
+            36,
+            WIDTH - CONTENT_X - CONTENT_W,
+            HEIGHT - 36,
+            COL_BG,
+        );
+        self.fill_rect(0, 312, WIDTH, HEIGHT - 312, COL_BG);
+        match screen {
+            Screen::MainHybrid => {
+                self.fill_rect(236, 36, GAP, 232, COL_BG);
+                self.fill_rect(CONTENT_X, 268, CONTENT_W, 8, COL_BG);
+            }
+            Screen::MainOutdoor => {
+                self.fill_rect(CONTENT_X, CONTENT_Y, CONTENT_W, 160 - CONTENT_Y, COL_BG);
+                self.fill_rect(164, 160, GAP, 152, COL_BG);
+                self.fill_rect(308, 160, GAP, 152, COL_BG);
+                self.fill_rect(CONTENT_X, 232, CONTENT_W, GAP, COL_BG);
+                self.fill_rect(CONTENT_X, 310, CONTENT_W, 2, COL_BG);
+            }
+            Screen::MainIndoor => {
+                self.fill_rect(CONTENT_X, CONTENT_Y, CONTENT_W, 56 - CONTENT_Y, COL_BG);
+                self.fill_rect(252, 56, GAP, 108, COL_BG);
+                self.fill_rect(CONTENT_X, 164, CONTENT_W, GAP, COL_BG);
+                self.fill_rect(164, 172, GAP, 138, COL_BG);
+                self.fill_rect(308, 172, GAP, 138, COL_BG);
+                self.fill_rect(CONTENT_X, 310, CONTENT_W, 2, COL_BG);
+            }
+            Screen::Hourly => {
+                for x in [128, 236, 344] {
+                    self.fill_rect(x, 36, GAP, 276, COL_BG);
+                }
+                self.fill_rect(CONTENT_X, 170, CONTENT_W, GAP, COL_BG);
+            }
+            Screen::Weekly => {
+                self.fill_rect(CONTENT_X, CONTENT_Y, CONTENT_W, 204 - CONTENT_Y, COL_BG);
+            }
+            Screen::GraphPressure | Screen::GraphOutdoorTemp | Screen::GraphIndoorTemp => {
+                self.fill_rect(CONTENT_X, CONTENT_Y, CONTENT_W, 58 - CONTENT_Y, COL_BG);
+            }
+            Screen::Insights | Screen::Slideshow | Screen::Settings => unreachable!(),
+        }
     }
 
     fn text_width(font: &Font, text: &str) -> u16 {
@@ -825,7 +1403,14 @@ impl Display {
         }
     }
 
-    fn draw_header(&mut self, status: u8, date: &str, time: &str, sync_pending: bool) {
+    fn draw_header(
+        &mut self,
+        status: u8,
+        location: &str,
+        date: &str,
+        time: &str,
+        sync_pending: bool,
+    ) {
         self.fill_rect(0, 0, WIDTH, 28, COL_BG);
         self.hline(0, 27, WIDTH, COL_BORDER);
         match status {
@@ -848,25 +1433,25 @@ impl Display {
                 COL_BG,
                 Align::Left,
             );
-            self.render_text(
+            self.render_text_fit(
                 92,
                 8,
                 54,
                 18,
-                "Пермь",
-                &FONT_13_REG,
+                location,
+                &[&FONT_13_REG],
                 COL_TEXT,
                 COL_BG,
                 Align::Left,
             );
         } else {
-            self.render_text(
+            self.render_text_fit(
                 27,
                 8,
-                64,
+                103,
                 18,
-                "Пермь",
-                &FONT_13_REG,
+                location,
+                &[&FONT_13_REG],
                 COL_TEXT,
                 COL_BG,
                 Align::Left,
@@ -967,47 +1552,70 @@ impl Display {
     }
 
     fn draw_pressure_line(&mut self, value: &str, trend: &str, trend_color: u16) {
-        const LABEL: &str = "Атмосферное давление:";
-        let label_w = Display::text_width(&FONT_15_REG, LABEL);
-        let value_w = Display::text_width(&FONT_18_BOLD, value);
-        let trend_w = if trend.is_empty() {
-            0
+        const LINE_Y: u16 = 282;
+        const LINE_H: u16 = 24;
+        let layout = pressure_line_layout(value, trend);
+        let x = PRESSURE_LINE_X + (PRESSURE_LINE_MAX_W - layout.total) / 2;
+        let value_x = x + layout.label_w + layout.gap;
+        let trend_x = value_x + layout.value_w + layout.gap;
+        let right_edge = PRESSURE_LINE_X + PRESSURE_LINE_MAX_W;
+        self.fill_rect(
+            PRESSURE_LINE_X,
+            LINE_Y,
+            x - PRESSURE_LINE_X,
+            LINE_H,
+            COL_CARD,
+        );
+        self.fill_rect(x + layout.label_w, LINE_Y, layout.gap, LINE_H, COL_CARD);
+        if !trend.is_empty() {
+            self.fill_rect(
+                value_x + layout.value_w,
+                LINE_Y,
+                layout.gap,
+                LINE_H,
+                COL_CARD,
+            );
+        }
+        let right_start = if trend.is_empty() {
+            value_x + layout.value_w
         } else {
-            Display::text_width(&FONT_13_BOLD, trend) + 16
+            trend_x + layout.trend_w
         };
-        let total = label_w + 8 + value_w + trend_w;
-        let available = 382u16;
-        let mut x = CONTENT_X + 6 + available.saturating_sub(total) / 2;
-        self.fill_rect(CONTENT_X, 276, CONTENT_W, 36, COL_CARD);
+        self.fill_rect(
+            right_start,
+            LINE_Y,
+            right_edge - right_start,
+            LINE_H,
+            COL_CARD,
+        );
         self.render_text_fit(
             x,
-            284,
-            label_w,
-            24,
-            LABEL,
-            &[&FONT_15_REG],
+            LINE_Y,
+            layout.label_w,
+            LINE_H,
+            layout.label,
+            &[layout.label_font],
             COL_SUBTEXT,
             COL_CARD,
             Align::Left,
         );
-        x += label_w + 8;
         self.render_text_fit(
-            x,
-            284,
-            value_w,
-            24,
+            value_x,
+            LINE_Y,
+            layout.value_w,
+            LINE_H,
             value,
-            &[&FONT_18_BOLD],
+            &[layout.value_font],
             COL_TEXT,
             COL_CARD,
             Align::Left,
         );
         if !trend.is_empty() {
             self.render_text_fit(
-                x + value_w + 16,
-                284,
-                trend_w - 16,
-                24,
+                trend_x,
+                LINE_Y,
+                layout.trend_w,
+                LINE_H,
                 trend,
                 &[&FONT_13_BOLD],
                 trend_color,
@@ -1065,9 +1673,9 @@ impl Display {
             Align::Center,
         );
         self.render_text_fit(
-            CONTENT_X + 112,
+            CONTENT_X + 100,
             192,
-            88,
+            100,
             18,
             &fields.outdoor_humidity,
             &[&FONT_13_REG],
@@ -1076,9 +1684,9 @@ impl Display {
             Align::Right,
         );
         self.render_text_fit(
-            CONTENT_X + 112,
+            CONTENT_X + 74,
             216,
-            88,
+            126,
             18,
             &fields.outdoor_wind,
             &[&FONT_13_REG],
@@ -1087,9 +1695,9 @@ impl Display {
             Align::Right,
         );
         self.render_text_fit(
-            CONTENT_X + 112,
+            CONTENT_X + 78,
             240,
-            88,
+            122,
             18,
             &fields.outdoor_precip,
             &[&FONT_13_REG],
@@ -1180,9 +1788,9 @@ impl Display {
         }
         if previous.outdoor_humidity != current.outdoor_humidity {
             self.render_text_fit(
-                CONTENT_X + 112,
+                CONTENT_X + 100,
                 192,
-                88,
+                100,
                 18,
                 &current.outdoor_humidity,
                 &[&FONT_13_REG],
@@ -1193,9 +1801,9 @@ impl Display {
         }
         if previous.outdoor_wind != current.outdoor_wind {
             self.render_text_fit(
-                CONTENT_X + 112,
+                CONTENT_X + 74,
                 216,
-                88,
+                126,
                 18,
                 &current.outdoor_wind,
                 &[&FONT_13_REG],
@@ -1206,9 +1814,9 @@ impl Display {
         }
         if previous.outdoor_precip != current.outdoor_precip {
             self.render_text_fit(
-                CONTENT_X + 112,
+                CONTENT_X + 78,
                 240,
-                88,
+                122,
                 18,
                 &current.outdoor_precip,
                 &[&FONT_13_REG],
@@ -1326,6 +1934,7 @@ impl Display {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_graph<F>(
         &mut self,
         title: &str,
@@ -1333,6 +1942,7 @@ impl Display {
         current: &str,
         color: u16,
         temperature_scale: bool,
+        utc_offset_seconds: i32,
         formatter: F,
     ) where
         F: Fn(f32, bool) -> String,
@@ -1360,7 +1970,18 @@ impl Display {
             Align::Right,
         );
         self.rounded_panel(CONTENT_X, 58, CONTENT_W, 254, COL_GRAPH_BG, COL_PANEL_EDGE);
-        if points.len() < 2 {
+        let mut clean: Vec<GraphPoint> = points
+            .iter()
+            .copied()
+            .filter(|point| point.at_unix > 0 && point.value.is_finite())
+            .collect();
+        clean.sort_by_key(|point| point.at_unix);
+        clean.dedup_by_key(|point| point.at_unix);
+        if let Some(last) = clean.last() {
+            let cutoff = last.at_unix.saturating_sub(24 * 3_600);
+            clean.retain(|point| point.at_unix >= cutoff);
+        }
+        if clean.len() < 2 {
             self.render_text_fit(
                 CONTENT_X + 12,
                 150,
@@ -1374,6 +1995,7 @@ impl Display {
             );
             return;
         }
+        let points = clean.as_slice();
 
         let step = points.len().div_ceil(96).max(1);
         let mut sampled = [GraphPoint::default(); 96];
@@ -1400,11 +2022,16 @@ impl Display {
             low = low.min(point.value);
             high = high.max(point.value);
         }
-        let min_range = if temperature_scale { 2.0 } else { 0.0 };
-        let pad = (((high - low).abs() * 0.08).max(min_range / 2.0)).max(0.1);
-        let lo = low - pad;
-        let hi = high + pad;
-        let range = hi - lo;
+        let min_span = if temperature_scale { 2.0 } else { 4.0 };
+        let actual_span = (high - low).abs();
+        let (lo, hi) = if actual_span < min_span {
+            let mid = (low + high) * 0.5;
+            (mid - min_span * 0.5, mid + min_span * 0.5)
+        } else {
+            let pad = (actual_span * 0.10).max(0.2);
+            (low - pad, high + pad)
+        };
+        let range = (hi - lo).max(0.1);
         let fine = hi - lo < 5.0;
 
         const X0: u16 = 96;
@@ -1435,7 +2062,7 @@ impl Display {
         for index in 0..5u16 {
             let x = X0 + (X1 - X0) * index / 4;
             self.fill_rect(x, Y0, 1, Y1 - Y0, COL_BORDER);
-            let label = fmt_local_hhmm(first_unix + span * index as u64 / 4);
+            let label = fmt_local_hhmm(first_unix + span * index as u64 / 4, utc_offset_seconds);
             self.render_text_fit(
                 x.saturating_sub(22),
                 Y1 + 6,
@@ -1614,7 +2241,12 @@ impl Display {
         );
         let yesterday = forecast
             .yesterday_temperature_c
-            .map(|value| format!("Вчера в это время {}", fmt_temp(Some(value))))
+            .map(|value| {
+                format!(
+                    "Вчера в это время {}",
+                    fmt_temp_pref(Some(value), data.config.detailed_temp)
+                )
+            })
             .unwrap_or_else(|| "Вчера в это время —".into());
         self.render_text_fit(
             220,
@@ -1630,8 +2262,14 @@ impl Display {
         let today = forecast.daily.first();
         let range = format!(
             "Днём {}   Ночью {}",
-            fmt_temp(today.and_then(|day| day.temperature_max_c)),
-            fmt_temp(today.and_then(|day| day.temperature_min_c))
+            fmt_temp_pref(
+                today.and_then(|day| day.temperature_max_c),
+                data.config.detailed_temp
+            ),
+            fmt_temp_pref(
+                today.and_then(|day| day.temperature_min_c),
+                data.config.detailed_temp
+            )
         );
         self.render_text_fit(
             220,
@@ -1645,12 +2283,17 @@ impl Display {
             Align::Left,
         );
 
-        let wind = fmt_wind(forecast.outdoor_wind_ms);
+        let wind = fmt_wind_pref(forecast.outdoor_wind_ms, data.config.wind_speed_unit);
         let gust = forecast
             .outdoor_gust_ms
-            .map(|value| format!("порывы {}", fmt_wind(Some(value))))
+            .map(|value| {
+                format!(
+                    "порывы {}",
+                    fmt_wind_pref(Some(value), data.config.wind_speed_unit)
+                )
+            })
             .unwrap_or_else(|| "порывы —".into());
-        let pressure = format!("{} гПа", fmt_pressure(data.pressure_hpa));
+        let pressure = fmt_pressure_pref(data.pressure_hpa, data.config.pressure_unit);
         let (trend, trend_color) = pressure_trend(data.pressure_history);
         let (uv_label, uv_value, uv_sub) = if forecast
             .outdoor_snow_depth_cm
@@ -1844,16 +2487,12 @@ impl Display {
             COL_CARD,
             Align::Left,
         );
-        let dew_point = data
-            .indoor_c
-            .zip(data.indoor_humidity_pct)
-            .map(|(temp, humidity)| compute_dew_point_c(temp, humidity));
         self.render_text_fit(
             climate_x + 8,
             136,
             176,
             24,
-            &fmt_temp(dew_point),
+            &fields.dew_point,
             &[&FONT_18_BOLD],
             COL_TEXT,
             COL_CARD,
@@ -1958,8 +2597,16 @@ impl Display {
         let min_temp = min_temp.or(data.indoor_c);
         let max_temp = max_temp.or(data.indoor_c);
         for (y, label, value) in [
-            (214, "Мин", fmt_temp(min_temp)),
-            (242, "Макс", fmt_temp(max_temp)),
+            (
+                214,
+                "Мин",
+                fmt_temp_pref(min_temp, data.config.detailed_temp),
+            ),
+            (
+                242,
+                "Макс",
+                fmt_temp_pref(max_temp, data.config.detailed_temp),
+            ),
         ] {
             self.render_text_fit(
                 history_x + 6,
@@ -1984,16 +2631,16 @@ impl Display {
                 Align::Right,
             );
         }
-        let spread = match (min_temp, max_temp) {
-            (Some(low), Some(high)) => high - low,
-            _ => 0.0,
-        };
+        let average = indoor_history_average(data.indoor_temp_history, data.indoor_c);
         self.render_text_fit(
             history_x + 6,
             280,
             card_w - 12,
             18,
-            &format!("размах {spread:.1}\u{00B0}"),
+            &format!(
+                "Средняя {}",
+                fmt_temp_pref(average, data.config.detailed_temp)
+            ),
             &[&FONT_13_REG],
             COL_SUBTEXT,
             COL_CARD,
@@ -2001,7 +2648,250 @@ impl Display {
         );
     }
 
-    fn draw_hourly_screen(&mut self, forecast: &ForecastView) {
+    fn update_outdoor(&mut self, previous: &Fields, current: &Fields, data: &UiData<'_>) {
+        if previous.outdoor_temp != current.outdoor_temp {
+            self.render_text_fit(
+                CONTENT_X,
+                58,
+                186,
+                84,
+                &current.outdoor_temp,
+                &[&FONT_58_BOLD, &FONT_44_BOLD, &FONT_18_BOLD],
+                COL_TEXT,
+                COL_BG,
+                Align::Left,
+            );
+        }
+        if previous.outdoor_feels != current.outdoor_feels {
+            self.render_text_fit(
+                220,
+                82,
+                232,
+                18,
+                &current.outdoor_feels,
+                &[&FONT_13_REG],
+                COL_SUBTEXT,
+                COL_BG,
+                Align::Left,
+            );
+        }
+        if previous.outdoor_humidity != current.outdoor_humidity {
+            let x = CONTENT_X + 136 + GAP + 4;
+            self.render_text_fit(
+                x,
+                184,
+                128,
+                24,
+                &current.outdoor_humidity,
+                &[&FONT_18_BOLD, &FONT_13_BOLD, &FONT_13_REG],
+                COL_TEXT,
+                COL_GRAPH_BG,
+                Align::Left,
+            );
+        }
+        if previous.outdoor_precip != current.outdoor_precip {
+            let x = CONTENT_X + 136 + GAP + 4;
+            self.render_text_fit(
+                x,
+                213,
+                128,
+                16,
+                &current.outdoor_precip,
+                &[&FONT_13_REG],
+                COL_SUBTEXT,
+                COL_GRAPH_BG,
+                Align::Left,
+            );
+        }
+        if previous.pressure_label != current.pressure_label || previous.trend != current.trend {
+            let x = CONTENT_X + (136 + GAP) * 2 + 4;
+            self.render_text_fit(
+                x,
+                184,
+                128,
+                24,
+                &current.pressure_label,
+                &[&FONT_18_BOLD, &FONT_13_BOLD, &FONT_13_REG],
+                COL_TEXT,
+                COL_GRAPH_BG,
+                Align::Left,
+            );
+            let (_, trend_color) = pressure_trend(data.pressure_history);
+            self.render_text_fit(
+                x,
+                213,
+                128,
+                16,
+                &current.trend,
+                &[&FONT_13_REG],
+                trend_color,
+                COL_GRAPH_BG,
+                Align::Left,
+            );
+        }
+    }
+
+    fn update_indoor(
+        &mut self,
+        previous: &Fields,
+        current: &Fields,
+        data: &UiData<'_>,
+        history_changed: bool,
+    ) {
+        if previous.indoor_temp != current.indoor_temp {
+            self.render_text_fit(
+                CONTENT_X + 8,
+                64,
+                208,
+                64,
+                &current.indoor_temp,
+                &[&FONT_58_BOLD, &FONT_44_BOLD],
+                COL_TEXT,
+                COL_CARD,
+                Align::Left,
+            );
+        }
+        if previous.indoor_feels != current.indoor_feels {
+            self.render_text_fit(
+                CONTENT_X + 8,
+                136,
+                208,
+                20,
+                &current.indoor_feels,
+                &[&FONT_15_REG, &FONT_13_REG],
+                COL_SUBTEXT,
+                COL_CARD,
+                Align::Left,
+            );
+        }
+        if previous.indoor_humidity != current.indoor_humidity {
+            self.render_text_fit(
+                CONTENT_X + 6,
+                208,
+                124,
+                26,
+                &current.indoor_humidity,
+                &[&FONT_18_BOLD, &FONT_15_REG],
+                COL_TEXT,
+                COL_CARD,
+                Align::Left,
+            );
+            self.draw_humidity_bar(CONTENT_X + 12, 246, 112, 6, data.indoor_humidity_pct);
+        }
+        if previous.climate != current.climate {
+            self.render_text_fit(
+                268,
+                82,
+                176,
+                24,
+                &current.climate,
+                &[&FONT_18_BOLD],
+                climate_color(&current.climate),
+                COL_CARD,
+                Align::Left,
+            );
+        }
+        if previous.dew_point != current.dew_point {
+            self.render_text_fit(
+                268,
+                136,
+                176,
+                24,
+                &current.dew_point,
+                &[&FONT_18_BOLD],
+                COL_TEXT,
+                COL_CARD,
+                Align::Left,
+            );
+        }
+        if previous.pressure_label != current.pressure_label {
+            let x = CONTENT_X + 136 + GAP + 6;
+            self.render_text_fit(
+                x,
+                216,
+                124,
+                26,
+                &current.pressure_label,
+                &[&FONT_18_BOLD, &FONT_15_REG],
+                COL_TEXT,
+                COL_CARD,
+                Align::Left,
+            );
+        }
+        if previous.trend != current.trend {
+            let x = CONTENT_X + 136 + GAP + 6;
+            let (_, trend_color) = pressure_trend(data.pressure_history);
+            self.render_text_fit(
+                x,
+                280,
+                124,
+                18,
+                &current.trend,
+                &[&FONT_13_BOLD],
+                trend_color,
+                COL_CARD,
+                Align::Left,
+            );
+        }
+        if history_changed {
+            let history_x = CONTENT_X + 136 + GAP + 136 + GAP;
+            let (min_temp, max_temp) = indoor_history_range(data.indoor_temp_history);
+            let min_temp = min_temp.or(data.indoor_c);
+            let max_temp = max_temp.or(data.indoor_c);
+            for (y, label, value) in [
+                (
+                    214,
+                    "Мин",
+                    fmt_temp_pref(min_temp, data.config.detailed_temp),
+                ),
+                (
+                    242,
+                    "Макс",
+                    fmt_temp_pref(max_temp, data.config.detailed_temp),
+                ),
+            ] {
+                self.render_text_fit(
+                    history_x + 6,
+                    y,
+                    40,
+                    20,
+                    label,
+                    &[&FONT_13_REG],
+                    COL_SUBTEXT,
+                    COL_CARD,
+                    Align::Left,
+                );
+                self.render_text_fit(
+                    history_x + 52,
+                    y,
+                    78,
+                    20,
+                    &value,
+                    &[&FONT_13_BOLD],
+                    COL_TEXT,
+                    COL_CARD,
+                    Align::Right,
+                );
+            }
+            let average = indoor_history_average(data.indoor_temp_history, data.indoor_c);
+            self.render_text_fit(
+                history_x + 6,
+                280,
+                124,
+                18,
+                &format!(
+                    "Средняя {}",
+                    fmt_temp_pref(average, data.config.detailed_temp)
+                ),
+                &[&FONT_13_REG],
+                COL_SUBTEXT,
+                COL_CARD,
+                Align::Left,
+            );
+        }
+    }
+
+    fn draw_hourly_screen(&mut self, forecast: &ForecastView, config: &StationConfig) {
         for index in 0..HOURLY_SLOTS {
             let x = CONTENT_X + (index % 4) as u16 * (100 + GAP);
             let y = CONTENT_Y + 2 + (index / 4) as u16 * (134 + GAP);
@@ -2011,7 +2901,7 @@ impl Display {
             }
             let hour = &forecast.hourly[index];
             let time = if hour.at_unix > 0 {
-                fmt_local_hhmm(hour.at_unix)
+                fmt_local_hhmm(hour.at_unix, config.utc_offset_seconds)
             } else {
                 format!("+{}ч", index)
             };
@@ -2032,7 +2922,7 @@ impl Display {
                 y + 56,
                 92,
                 28,
-                &fmt_int_temp(hour.temperature_c),
+                &fmt_temp_pref(hour.temperature_c, config.detailed_temp),
                 &[&FONT_18_BOLD, &FONT_15_REG, &FONT_13_REG],
                 COL_TEXT,
                 COL_GRAPH_BG,
@@ -2059,7 +2949,7 @@ impl Display {
                 y + 108,
                 92,
                 16,
-                &fmt_wind(hour.wind_ms),
+                &fmt_wind_pref(hour.wind_ms, config.wind_speed_unit),
                 &[&FONT_13_REG],
                 COL_SUBTEXT,
                 COL_GRAPH_BG,
@@ -2068,7 +2958,7 @@ impl Display {
         }
     }
 
-    fn draw_weekly_screen(&mut self, forecast: &ForecastView) {
+    fn draw_weekly_screen(&mut self, forecast: &ForecastView, config: &StationConfig) {
         for index in 0..DAILY_SLOTS {
             let x = CONTENT_X + index as u16 * (57 + 4);
             self.fill_rect(x, 34, 57, 164, COL_GRAPH_BG);
@@ -2078,7 +2968,7 @@ impl Display {
             let day = &forecast.daily[index];
             let weekend = day.weekday >= 5;
             self.render_text(
-                x + 2,
+                x,
                 38,
                 57,
                 18,
@@ -2089,7 +2979,7 @@ impl Display {
                 Align::Center,
             );
             self.render_text(
-                x + 2,
+                x,
                 56,
                 57,
                 16,
@@ -2101,29 +2991,29 @@ impl Display {
             );
             self.draw_weather_icon(day.weather_code, x + 18, 74, COL_TEXT);
             self.render_text(
-                x + 2,
+                x,
                 102,
                 57,
                 20,
-                &fmt_int_temp(day.temperature_max_c),
+                &fmt_temp_pref(day.temperature_max_c, config.detailed_temp),
                 &FONT_13_BOLD,
                 COL_TEXT,
                 COL_GRAPH_BG,
                 Align::Center,
             );
             self.render_text(
-                x + 2,
+                x,
                 120,
                 57,
                 16,
-                &fmt_int_temp(day.temperature_min_c),
+                &fmt_temp_pref(day.temperature_min_c, config.detailed_temp),
                 &FONT_13_REG,
                 COL_SUBTEXT,
                 COL_GRAPH_BG,
                 Align::Center,
             );
             self.render_text(
-                x + 2,
+                x,
                 138,
                 57,
                 16,
@@ -2139,7 +3029,7 @@ impl Display {
                 .map(|value| format!("{:.1} мм", value))
                 .unwrap_or_else(|| "сухо".into());
             self.render_text(
-                x + 2,
+                x,
                 154,
                 57,
                 16,
@@ -2150,11 +3040,11 @@ impl Display {
                 Align::Center,
             );
             self.render_text(
-                x + 2,
+                x,
                 170,
                 57,
                 14,
-                &fmt_wind(day.wind_ms),
+                &fmt_wind_pref(day.wind_ms, config.wind_speed_unit),
                 &FONT_13_REG,
                 COL_MUTED,
                 COL_GRAPH_BG,
@@ -2184,9 +3074,9 @@ impl Display {
             let color = grade_color(card.grade);
             self.fill_rect(136, y + 3, 102, row_h - 8, COL_GRAPH_BG);
             self.render_text_fit(
-                136,
+                140,
                 y + 7,
-                102,
+                94,
                 row_h - 16,
                 card.grade,
                 &[&FONT_13_BOLD, &FONT_13_REG],
@@ -2208,33 +3098,70 @@ impl Display {
         }
     }
 
-    fn draw_qr(&mut self, url: &str) {
-        let mut tempbuffer = [0u8; Version::MAX.buffer_len()];
-        let mut outbuffer = [0u8; Version::MAX.buffer_len()];
+    fn draw_qr_block(&mut self, url: &str, host_port: &str) {
+        let version = Version::new(5);
+        let mut tempbuffer = [0u8; Version::new(5).buffer_len()];
+        let mut outbuffer = [0u8; Version::new(5).buffer_len()];
         let Ok(qr) = QrCode::encode_text(
             url,
             &mut tempbuffer,
             &mut outbuffer,
             QrCodeEcc::Medium,
-            Version::MIN,
-            Version::MAX,
+            version,
+            version,
             None,
             true,
         ) else {
             return;
         };
         let modules = qr.size() as u16;
-        let side = modules + 8;
-        let scale = (QR_BOX / side).max(2);
+        let side = modules + 4;
+        let col_x = 276u16;
+        let col_w = 176u16;
+        let title_y = CONTENT_Y;
+        let address_y = 276u16;
+        let qr_top = 62u16;
+        let qr_bottom = 266u16;
+        let qr_area_h = qr_bottom - qr_top;
+        let mut scale = 1u16;
+        let mut best_distance = u16::MAX;
+        for candidate in 1..=8u16 {
+            let total = side * candidate;
+            if total > col_w || total > qr_area_h {
+                break;
+            }
+            let distance = if (140..=165).contains(&total) {
+                0
+            } else {
+                total.abs_diff(152)
+            };
+            if distance < best_distance {
+                best_distance = distance;
+                scale = candidate;
+            }
+        }
         let total = side * scale;
-        let quiet = 4 * scale;
-        self.fill_rect(QR_X, QR_Y, total, total, COL_WHITE);
+        let quiet = 2 * scale;
+        let qr_x = col_x + (col_w - total) / 2;
+        let qr_y = qr_top + (qr_area_h - total) / 2;
+        self.render_text_fit(
+            col_x,
+            title_y,
+            col_w,
+            20,
+            "Настройка с телефона",
+            &[&FONT_13_BOLD, &FONT_13_REG],
+            COL_ACCENT,
+            COL_BG,
+            Align::Center,
+        );
+        self.fill_rect(qr_x, qr_y, total, total, COL_WHITE);
         for row in 0..modules {
             for column in 0..modules {
                 if qr.get_module(column as i32, row as i32) {
                     self.fill_rect(
-                        QR_X + quiet + column * scale,
-                        QR_Y + quiet + row * scale,
+                        qr_x + quiet + column * scale,
+                        qr_y + quiet + row * scale,
                         scale,
                         scale,
                         COL_QR_DARK,
@@ -2242,11 +3169,57 @@ impl Display {
                 }
             }
         }
+        self.render_text_fit(
+            col_x,
+            address_y,
+            col_w,
+            20,
+            host_port,
+            &[&FONT_13_REG],
+            COL_SUBTEXT,
+            COL_BG,
+            Align::Center,
+        );
+    }
+
+    fn draw_wifi_setup_panel(&mut self) {
+        self.rounded_panel(276, 92, 176, 156, COL_GRAPH_BG, COL_BORDER);
+        self.render_text_fit(
+            276,
+            126,
+            176,
+            22,
+            "Подключите Wi-Fi",
+            &[&FONT_13_BOLD, &FONT_13_REG],
+            COL_ACCENT,
+            COL_GRAPH_BG,
+            Align::Center,
+        );
+        self.render_text_fit(
+            276,
+            158,
+            176,
+            20,
+            "для настройки",
+            &[&FONT_13_REG],
+            COL_SUBTEXT,
+            COL_GRAPH_BG,
+            Align::Center,
+        );
+        self.render_text_fit(
+            276,
+            180,
+            176,
+            20,
+            "с телефона",
+            &[&FONT_13_REG],
+            COL_SUBTEXT,
+            COL_GRAPH_BG,
+            Align::Center,
+        );
     }
 
     fn draw_settings_screen(&mut self, data: &UiData<'_>) {
-        let url = config_url(data.wifi_ip);
-        let host_port = config_host_port(data.wifi_ip);
         let (wifi, wifi_color) = match data.wifi_status {
             1 => ("Подключено", COL_GREEN),
             2 => ("Нет сети", COL_RED),
@@ -2256,14 +3229,20 @@ impl Display {
             .wifi_ip
             .map(|octets| format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]))
             .unwrap_or_else(|| "—".into());
+        let config = data.config;
+        let units = format!(
+            "{}, {}",
+            pressure_unit_label(config.pressure_unit),
+            config.wind_speed_unit.label()
+        );
         let rows: [(&str, String, u16); 7] = [
-            ("Город", "Пермь".into(), COL_TEXT),
+            ("Город", config.location_name.clone(), COL_TEXT),
             ("Сеть", wifi.into(), wifi_color),
             ("IP", ip, COL_TEXT),
-            ("Яркость", "80%".into(), COL_TEXT),
-            ("Звук", "80%".into(), COL_TEXT),
-            ("Диктор", "Евгений".into(), COL_TEXT),
-            ("Единицы", "гПа, м/с".into(), COL_TEXT),
+            ("Яркость", format!("{}%", data.current_brightness), COL_TEXT),
+            ("Звук", format!("{}%", config.volume_pct), COL_TEXT),
+            ("Диктор", voice_label(config.voice_profile).into(), COL_TEXT),
+            ("Единицы", units, COL_TEXT),
         ];
         self.render_text_fit(
             CONTENT_X,
@@ -2303,32 +3282,42 @@ impl Display {
             );
         }
 
-        self.render_text_fit(
-            276,
-            CONTENT_Y,
-            176,
-            20,
-            "Настройка с телефона",
-            &[&FONT_13_BOLD, &FONT_13_REG],
-            COL_ACCENT,
-            COL_BG,
-            Align::Center,
-        );
-        self.draw_qr(&url);
-        self.render_text_fit(
-            276,
-            212,
-            176,
-            20,
-            &host_port,
-            &[&FONT_13_REG],
-            COL_SUBTEXT,
-            COL_BG,
-            Align::Center,
-        );
+        match data.wifi_ip {
+            Some(_) => {
+                self.draw_qr_block(&config_url(data.wifi_ip), &config_host_port(data.wifi_ip))
+            }
+            None => self.draw_wifi_setup_panel(),
+        }
     }
 
-    fn draw_slideshow_screen(&mut self) {
+    fn draw_slideshow_screen(&mut self, slot: Option<u8>) {
+        if let Some(slot) = slot {
+            const BAND_ROWS: u16 = 8;
+            let total_rows = HEIGHT - 28;
+            let mut row = 0u16;
+            let mut ok = true;
+            while row < total_rows {
+                let rows = BAND_ROWS.min(total_rows - row);
+                let bytes = WIDTH as usize * rows as usize * 2;
+                let offset = row as usize * WIDTH as usize * 2;
+                if crate::storage::read_photo_chunk(slot, offset, &mut self.transfer[..bytes])
+                    .is_err()
+                {
+                    ok = false;
+                    break;
+                }
+                if self.set_window(0, 28 + row, WIDTH, rows) {
+                    self.dc.set_high();
+                    self.cs.set_low();
+                    let _ = self.spi.write(&self.transfer[..bytes]);
+                    self.cs.set_high();
+                }
+                row += rows;
+            }
+            if ok {
+                return;
+            }
+        }
         self.rounded_panel(CONTENT_X, 36, CONTENT_W, 264, COL_GRAPH_BG, COL_BORDER);
         self.render_text_fit(
             CONTENT_X,
@@ -2355,27 +3344,23 @@ impl Display {
     }
 
     fn draw_screen_static(&mut self, screen: Screen, fields: &Fields, data: &UiData<'_>) {
+        self.reset_animation();
         match screen {
             Screen::MainHybrid => self.draw_main(fields),
             Screen::MainOutdoor => self.draw_outdoor_screen(fields, data),
             Screen::MainIndoor => self.draw_indoor_screen(fields, data),
-            Screen::Hourly => self.draw_hourly_screen(&data.forecast),
-            Screen::Weekly => self.draw_weekly_screen(&data.forecast),
+            Screen::Hourly => self.draw_hourly_screen(&data.forecast, data.config),
+            Screen::Weekly => self.draw_weekly_screen(&data.forecast, data.config),
             Screen::GraphPressure => {
-                let current = format!("{} гПа", fmt_pressure(data.pressure_hpa));
+                let current = fmt_pressure_pref(data.pressure_hpa, data.config.pressure_unit);
                 self.draw_graph(
                     "АТМОСФЕРНОЕ ДАВЛЕНИЕ (24 Ч)",
                     data.pressure_history,
                     &current,
                     COL_ACCENT,
                     false,
-                    |value, fine| {
-                        if fine {
-                            format!("{value:.1}")
-                        } else {
-                            fmt_pressure(Some(value))
-                        }
-                    },
+                    data.config.utc_offset_seconds,
+                    |value, _fine| fmt_pressure_value(value, data.config.pressure_unit),
                 );
             }
             Screen::GraphOutdoorTemp => {
@@ -2384,12 +3369,13 @@ impl Display {
                 self.draw_graph(
                     "ТЕМПЕРАТУРА НА УЛИЦЕ (24 Ч)",
                     points,
-                    &fmt_temp(data.outdoor_c),
+                    &fmt_temp_pref(data.outdoor_c, data.config.detailed_temp),
                     COL_ACCENT,
                     true,
+                    data.config.utc_offset_seconds,
                     |value, fine| {
                         if fine {
-                            fmt_temp(Some(value))
+                            fmt_temp_pref(Some(value), data.config.detailed_temp)
                         } else {
                             fmt_int_temp(Some(value))
                         }
@@ -2397,22 +3383,17 @@ impl Display {
                 );
             }
             Screen::GraphIndoorTemp => {
-                let (low, high) = indoor_history_range(data.indoor_temp_history);
-                let current = match (low, high) {
-                    (Some(low), Some(high)) if low != high => {
-                        format!("{} / {}", fmt_temp(Some(low)), fmt_temp(Some(high)))
-                    }
-                    _ => fmt_temp(data.indoor_c),
-                };
+                let current = fmt_temp_pref(data.indoor_c, data.config.detailed_temp);
                 self.draw_graph(
                     "ТЕМПЕРАТУРА В ДОМЕ (24 Ч)",
                     data.indoor_temp_history,
                     &current,
                     COL_AMBER,
                     true,
+                    data.config.utc_offset_seconds,
                     |value, fine| {
                         if fine {
-                            fmt_temp(Some(value))
+                            fmt_temp_pref(Some(value), data.config.detailed_temp)
                         } else {
                             fmt_int_temp(Some(value))
                         }
@@ -2420,18 +3401,27 @@ impl Display {
                 );
             }
             Screen::Insights => self.draw_insights_screen(data),
-            Screen::Slideshow => self.draw_slideshow_screen(),
+            Screen::Slideshow => self.draw_slideshow_screen(data.active_photo_slot),
             Screen::Settings => self.draw_settings_screen(data),
         }
     }
 
     pub async fn render(&mut self, ui: &UiState, data: &UiData<'_>) {
         let cache = RenderCache::from(ui, data);
-        let full = self.current_screen != Some(ui.screen) || self.cache.is_none();
+        let previous_summary = self.cache.as_ref().map(|previous| previous.summary_on);
+        let revision_changed = self
+            .cache
+            .as_ref()
+            .is_some_and(|previous| previous.config_revision != cache.config_revision);
+        let full =
+            self.current_screen != Some(ui.screen) || self.cache.is_none() || revision_changed;
+        let mut content_redrawn = full;
         if full {
-            self.clear_viewport();
+            self.prepare_screen(ui.screen);
+            self.reset_animation();
             self.draw_header(
                 cache.wifi_status,
+                &data.config.location_name,
                 &cache.fields.date,
                 &cache.fields.time,
                 cache.sync_pending,
@@ -2442,34 +3432,149 @@ impl Display {
             if previous.wifi_status != cache.wifi_status
                 || previous.sync_pending != cache.sync_pending
                 || previous.fields.date != cache.fields.date
-                || previous.fields.time != cache.fields.time
             {
                 self.draw_header(
                     cache.wifi_status,
+                    &data.config.location_name,
                     &cache.fields.date,
                     &cache.fields.time,
                     cache.sync_pending,
                 );
+            } else if previous.fields.time != cache.fields.time {
+                self.render_text(
+                    WIDTH - 84,
+                    8,
+                    76,
+                    18,
+                    &cache.fields.time,
+                    &FONT_13_REG,
+                    COL_TEXT,
+                    COL_BG,
+                    Align::Right,
+                );
             }
             match ui.screen {
                 Screen::MainHybrid => {
-                    if previous.fields != cache.fields {
+                    let weather_changed = previous.fields.weather_changed(&cache.fields);
+                    let forecast_changed = previous.forecast != cache.forecast;
+                    if weather_changed && !forecast_changed {
                         self.update_main(&previous.fields, &cache.fields);
+                    } else if weather_changed || forecast_changed {
+                        self.draw_screen_static(ui.screen, &cache.fields, data);
+                        content_redrawn = true;
                     }
                 }
-                _ => {
-                    if previous.fields != cache.fields
-                        || previous.forecast != cache.forecast
-                        || previous.wifi_ip != cache.wifi_ip
-                        || previous.pressure_history_sig != cache.pressure_history_sig
+                Screen::MainOutdoor => {
+                    if previous.forecast != cache.forecast {
+                        self.draw_screen_static(ui.screen, &cache.fields, data);
+                        content_redrawn = true;
+                    } else if previous.fields.outdoor_sensor_changed(&cache.fields) {
+                        self.update_outdoor(&previous.fields, &cache.fields, data);
+                    }
+                }
+                Screen::MainIndoor => {
+                    if previous.fields.indoor_sensor_changed(&cache.fields)
                         || previous.indoor_temp_history_sig != cache.indoor_temp_history_sig
                     {
+                        self.update_indoor(
+                            &previous.fields,
+                            &cache.fields,
+                            data,
+                            previous.indoor_temp_history_sig != cache.indoor_temp_history_sig,
+                        );
+                    }
+                }
+                Screen::Hourly | Screen::Weekly => {
+                    if previous.forecast != cache.forecast {
                         self.draw_screen_static(ui.screen, &cache.fields, data);
+                        content_redrawn = true;
+                    }
+                }
+                Screen::GraphPressure => {
+                    if previous.pressure_history_sig != cache.pressure_history_sig {
+                        self.draw_screen_static(ui.screen, &cache.fields, data);
+                        content_redrawn = true;
+                    } else if previous.fields.pressure_label != cache.fields.pressure_label {
+                        self.render_text_fit(
+                            322,
+                            CONTENT_Y,
+                            130,
+                            20,
+                            &cache.fields.pressure_label,
+                            &[&FONT_13_REG, &FONT_13_BOLD],
+                            COL_TEXT,
+                            COL_BG,
+                            Align::Right,
+                        );
+                    }
+                }
+                Screen::GraphOutdoorTemp => {
+                    if previous.forecast != cache.forecast {
+                        self.draw_screen_static(ui.screen, &cache.fields, data);
+                        content_redrawn = true;
+                    } else if previous.fields.outdoor_temp != cache.fields.outdoor_temp {
+                        self.render_text_fit(
+                            322,
+                            CONTENT_Y,
+                            130,
+                            20,
+                            &cache.fields.outdoor_temp,
+                            &[&FONT_13_REG, &FONT_13_BOLD],
+                            COL_TEXT,
+                            COL_BG,
+                            Align::Right,
+                        );
+                    }
+                }
+                Screen::GraphIndoorTemp => {
+                    if previous.indoor_temp_history_sig != cache.indoor_temp_history_sig {
+                        self.draw_screen_static(ui.screen, &cache.fields, data);
+                        content_redrawn = true;
+                    } else if previous.fields.indoor_temp != cache.fields.indoor_temp {
+                        self.render_text_fit(
+                            322,
+                            CONTENT_Y,
+                            130,
+                            20,
+                            &cache.fields.indoor_temp,
+                            &[&FONT_13_REG, &FONT_13_BOLD],
+                            COL_TEXT,
+                            COL_BG,
+                            Align::Right,
+                        );
+                    }
+                }
+                Screen::Insights => {
+                    if previous.forecast != cache.forecast
+                        || previous.fields.outdoor_temp != cache.fields.outdoor_temp
+                        || previous.fields.outdoor_feels != cache.fields.outdoor_feels
+                    {
+                        self.draw_screen_static(ui.screen, &cache.fields, data);
+                        content_redrawn = true;
+                    }
+                }
+                Screen::Slideshow => {
+                    if previous.active_photo_slot != cache.active_photo_slot
+                        || previous.photo_revision != cache.photo_revision
+                    {
+                        self.draw_screen_static(ui.screen, &cache.fields, data);
+                        content_redrawn = true;
+                    }
+                }
+                Screen::Settings => {
+                    if previous.wifi_status != cache.wifi_status
+                        || previous.wifi_ip != cache.wifi_ip
+                        || previous.current_brightness != cache.current_brightness
+                    {
+                        self.draw_screen_static(ui.screen, &cache.fields, data);
+                        content_redrawn = true;
                     }
                 }
             }
         }
-        self.draw_screen_decorations(ui.screen, ui.summary_on);
+        if content_redrawn || previous_summary != Some(ui.summary_on) {
+            self.draw_screen_decorations(ui.screen, ui.summary_on);
+        }
         self.current_screen = Some(ui.screen);
         self.cache = Some(cache);
     }
@@ -2504,7 +3609,10 @@ fn uv_phrase(uv: Option<f32>) -> &'static str {
     }
 }
 
-fn wind_phrase(wind: Option<f32>) -> &'static str {
+fn wind_phrase(wind: Option<f32>, gust: Option<f32>) -> &'static str {
+    if gust.is_some_and(|value| value >= 10.0) {
+        return "порывистый ветер";
+    }
     match wind {
         Some(value) if value < 2.0 => "штиль",
         Some(value) if value < 5.0 => "слабый ветер",
@@ -2534,8 +3642,8 @@ fn config_host_port(ip: Option<[u8; 4]>) -> String {
     }
 }
 
-fn fmt_local_hhmm(unix: u64) -> String {
-    let seconds = (unix as i64 + UTC_OFFSET_SECONDS).rem_euclid(86_400);
+fn fmt_local_hhmm(unix: u64, utc_offset_seconds: i32) -> String {
+    let seconds = (unix as i64 + utc_offset_seconds as i64).rem_euclid(86_400);
     format!("{:02}:{:02}", seconds / 3_600, seconds % 3_600 / 60)
 }
 
@@ -2564,14 +3672,14 @@ fn fmt_int_temp(value: Option<f32>) -> String {
 
 fn grade_color(grade: &str) -> u16 {
     match grade {
-        "Отлично" | "Спокойное" | "Сухо" => COL_GREEN,
+        "Отлично" | "Спокойное" | "Спокойно" | "Сухо" => COL_GREEN,
         "Хорошо" | "Норма" | "Морозно" | "Идёт снег" | "Небольшие" => {
             COL_ACCENT
         }
-        "Средне" | "Дождь" | "Возмущённое" | "Идёт дождь" | "Осадки" => {
+        "Средне" | "Дождь" | "Возмущённое" | "Порывистый" | "Идёт дождь" | "Осадки" => {
             COL_YELLOW
         }
-        "Плохо" | "Очень плохо" | "Буря" => COL_RED,
+        "Плохо" | "Очень плохо" | "Сильный" | "Буря" => COL_RED,
         _ => COL_MUTED,
     }
 }
@@ -2586,13 +3694,17 @@ fn temperature_grade(temp: Option<f32>) -> &'static str {
     }
 }
 
-fn wind_grade(wind: Option<f32>) -> &'static str {
-    match wind {
-        Some(value) if value < 2.0 => "Спокойное",
-        Some(value) if value < 5.0 => "Норма",
-        Some(value) if value < 9.0 => "Возмущённое",
-        Some(_) => "Буря",
-        None => "Нет данных",
+fn wind_grade(wind: Option<f32>, gust: Option<f32>) -> &'static str {
+    let wind = wind.unwrap_or(0.0);
+    let gust = gust.unwrap_or(0.0);
+    if wind >= 9.0 || gust >= 15.0 {
+        "Сильный"
+    } else if wind >= 5.0 || gust >= 10.0 {
+        "Порывистый"
+    } else if wind >= 2.0 {
+        "Норма"
+    } else {
+        "Спокойно"
     }
 }
 
@@ -2643,10 +3755,23 @@ fn insight_cards(data: &UiData<'_>) -> [InsightCardView; INSIGHT_SLOTS] {
     } else if snow >= 1.0 {
         ("Лыжи", "Средне", format!("покров {:.0} см", snow))
     } else {
+        let bike_grade = if current_precip >= 0.1
+            || prob >= 60.0
+            || wind.is_some_and(|value| value >= 10.0)
+            || gust.is_some_and(|value| value >= 12.0)
+        {
+            "Плохо"
+        } else {
+            temperature_grade(feels)
+        };
         (
             "Велосипед",
-            temperature_grade(feels),
-            format!("{}, {}", fmt_temp(feels), wind_phrase(wind)),
+            bike_grade,
+            format!(
+                "{}, {}",
+                fmt_temp_pref(temp, data.config.detailed_temp),
+                wind_phrase(wind, gust)
+            ),
         )
     };
     let uv_grade = if uv < 3.0 {
@@ -2671,8 +3796,12 @@ fn insight_cards(data: &UiData<'_>) -> [InsightCardView; INSIGHT_SLOTS] {
         ("Сухо", "без осадков".into())
     };
     let wind_text = match gust {
-        Some(value) => format!("{}, порывы {}", fmt_wind(wind), fmt_wind(Some(value))),
-        None => fmt_wind(wind),
+        Some(value) => format!(
+            "{}, порывы {}",
+            fmt_wind_pref(wind, data.config.wind_speed_unit),
+            fmt_wind_pref(Some(value), data.config.wind_speed_unit)
+        ),
+        None => fmt_wind_pref(wind, data.config.wind_speed_unit),
     };
 
     let card = |title: &'static str, grade: &'static str, text: String| InsightCardView {
@@ -2684,12 +3813,20 @@ fn insight_cards(data: &UiData<'_>) -> [InsightCardView; INSIGHT_SLOTS] {
         card(
             "Прогулка",
             walk_grade,
-            format!("{}, {}", fmt_temp(feels), wind_phrase(wind)),
+            format!(
+                "{}, {}",
+                fmt_temp_pref(temp, data.config.detailed_temp),
+                wind_phrase(wind, gust)
+            ),
         ),
         card(
             "Бег на улице",
             run_grade,
-            format!("{}, осадки {}%", fmt_temp(feels), prob as u16),
+            format!(
+                "ощущ. {}, осадки {}%",
+                fmt_temp_pref(feels, data.config.detailed_temp),
+                prob as u16
+            ),
         ),
         card(season.0, season.1, season.2),
         card(
@@ -2698,7 +3835,7 @@ fn insight_cards(data: &UiData<'_>) -> [InsightCardView; INSIGHT_SLOTS] {
             format!("{} — {}", uv as u16, uv_phrase(Some(uv))),
         ),
         card("Осадки 24 ч", precip_grade, precip_text),
-        card("Ветер", wind_grade(wind), wind_text),
+        card("Ветер", wind_grade(wind, gust), wind_text),
     ]
 }
 
@@ -2777,6 +3914,13 @@ fn indoor_history_range(points: &[GraphPoint]) -> (Option<f32>, Option<f32>) {
     (Some(low), Some(high))
 }
 
+fn indoor_history_average(points: &[GraphPoint], current: Option<f32>) -> Option<f32> {
+    if points.len() < 2 {
+        return current;
+    }
+    Some(points.iter().map(|point| point.value).sum::<f32>() / points.len() as f32)
+}
+
 fn fmt_temp(value: Option<f32>) -> String {
     match value {
         Some(v) => {
@@ -2801,10 +3945,42 @@ fn fmt_humidity_int(value: Option<f32>) -> String {
     }
 }
 
-fn fmt_pressure(value: Option<f32>) -> String {
+fn fmt_temp_pref(value: Option<f32>, detailed: bool) -> String {
+    if detailed {
+        fmt_temp(value)
+    } else {
+        fmt_int_temp(value)
+    }
+}
+
+fn pressure_unit_label(unit: PressureUnit) -> &'static str {
+    match unit {
+        PressureUnit::Pascal => "Па",
+        PressureUnit::Hectopascal => "гПа",
+        PressureUnit::Kilopascal => "кПа",
+        PressureUnit::MillimetreOfMercury => "мм рт. ст.",
+    }
+}
+
+fn fmt_pressure_value(value: f32, unit: PressureUnit) -> String {
+    match unit {
+        PressureUnit::Pascal => format!("{}", roundf(value * 100.0) as i32),
+        PressureUnit::Hectopascal => format!("{}", roundf(value) as i32),
+        PressureUnit::Kilopascal => format!("{:.1}", value / 10.0),
+        PressureUnit::MillimetreOfMercury => {
+            format!("{}", roundf(value * 0.750_061_6) as i32)
+        }
+    }
+}
+
+fn fmt_pressure_pref(value: Option<f32>, unit: PressureUnit) -> String {
     match value {
-        Some(v) => format!("{}", (v + 0.5) as u16),
-        None => "----".into(),
+        Some(value) => format!(
+            "{} {}",
+            fmt_pressure_value(value, unit),
+            pressure_unit_label(unit)
+        ),
+        None => format!("---- {}", pressure_unit_label(unit)),
     }
 }
 
@@ -2815,10 +3991,22 @@ fn fmt_percent(value: Option<f32>) -> String {
     }
 }
 
-fn fmt_wind(value: Option<f32>) -> String {
+fn fmt_wind_pref(value: Option<f32>, unit: WindSpeedUnit) -> String {
     match value {
-        Some(v) => format!("{v:.1} м/с"),
-        None => "-- м/с".into(),
+        Some(v) => match unit {
+            WindSpeedUnit::MetresPerSecond => format!("{v:.1} м/с"),
+            WindSpeedUnit::KilometresPerHour => format!("{:.1} км/ч", v * 3.6),
+        },
+        None => format!("-- {}", unit.label()),
+    }
+}
+
+fn voice_label(profile: VoiceProfile) -> &'static str {
+    match profile {
+        VoiceProfile::Eugene => "Голос 1",
+        VoiceProfile::EugeneWarm => "Голос 2",
+        VoiceProfile::Kseniya => "Голос 3",
+        VoiceProfile::XeniaSoft => "Голос 4",
     }
 }
 
@@ -2832,7 +4020,11 @@ fn fmt_precip(probability: Option<f32>, mm: Option<f32>) -> String {
     }
 }
 
-fn format_local_datetime(unix_seconds: Option<u64>, wifi_status: u8) -> (String, String) {
+fn format_local_datetime(
+    unix_seconds: Option<u64>,
+    wifi_status: u8,
+    utc_offset_seconds: i32,
+) -> (String, String) {
     let Some(unix_seconds) = unix_seconds else {
         return if wifi_status <= 1 {
             ("Синхронизация".into(), "--:--".into())
@@ -2841,7 +4033,7 @@ fn format_local_datetime(unix_seconds: Option<u64>, wifi_status: u8) -> (String,
         };
     };
     let Some(datetime) =
-        DateTime::<Utc>::from_timestamp(unix_seconds as i64 + UTC_OFFSET_SECONDS, 0)
+        DateTime::<Utc>::from_timestamp(unix_seconds as i64 + utc_offset_seconds as i64, 0)
     else {
         return ("—".into(), "--:--".into());
     };
@@ -2917,8 +4109,9 @@ fn pressure_trend_from_str(trend: &str) -> (&str, u16) {
 #[cfg(test)]
 mod tests {
     use super::{
-        config_host_port, fitted_text, fmt_int_temp, fmt_temp, glyph_alpha, Display, Font,
-        FONT_13_BOLD, FONT_13_REG, FONT_15_REG, FONT_18_BOLD,
+        config_host_port, fitted_text, fmt_int_temp, fmt_temp, glyph_alpha, pressure_line_layout,
+        Display, Font, FONT_13_BOLD, FONT_13_REG, FONT_15_REG, FONT_18_BOLD, PRESSURE_LINE_MAX_W,
+        PRESSURE_LINE_X,
     };
 
     fn assert_fits(text: &str, fonts: &[&Font], width: u16) {
@@ -2960,6 +4153,7 @@ mod tests {
             let (fitted, _) = fitted_text(sample, &[&FONT_13_REG], 92);
             assert!(Display::text_width(&FONT_13_REG, &fitted) <= 92, "{fitted}");
         }
+        assert_fits("100% (24.5 мм)", &[&FONT_13_REG], 122);
         let (fitted, _) = fitted_text(
             "АТМОСФЕРНОЕ ДАВЛЕНИЕ (24 Ч)",
             &[&FONT_13_BOLD, &FONT_13_REG],
@@ -3014,7 +4208,7 @@ mod tests {
             "Нет сети",
             "192.168.0.7",
             "80%",
-            "Евгений",
+            "Голос 1",
             "гПа, м/с",
             "—",
         ] {
@@ -3028,5 +4222,28 @@ mod tests {
             176,
         );
         assert_fits(&config_host_port(None), &[&FONT_13_REG], 176);
+    }
+
+    #[test]
+    fn pressure_full_label_with_falling_trend_fits() {
+        let layout = pressure_line_layout("984 гПа", "↓ падает");
+        assert_eq!(layout.label, "Атмосферное давление:");
+        assert!(layout.total <= PRESSURE_LINE_MAX_W, "{:?}", layout.total);
+        let right = PRESSURE_LINE_X + (PRESSURE_LINE_MAX_W - layout.total) / 2 + layout.total;
+        assert!(right <= 420, "right edge {right}");
+    }
+
+    #[test]
+    fn pressure_line_stays_away_from_speaker() {
+        for (value, trend) in [
+            ("104850 Па", "↑ растёт"),
+            ("760 мм рт. ст.", "↓ падает"),
+            ("1013 гПа", "→ стабильно"),
+        ] {
+            let layout = pressure_line_layout(value, trend);
+            assert!(layout.total <= PRESSURE_LINE_MAX_W, "{value} {trend}");
+            let right = PRESSURE_LINE_X + (PRESSURE_LINE_MAX_W - layout.total) / 2 + layout.total;
+            assert!(right <= 414, "right edge {right} for {value} {trend}");
+        }
     }
 }

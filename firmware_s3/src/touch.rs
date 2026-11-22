@@ -233,7 +233,9 @@ impl Touch {
                         ));
                         return None;
                     }
-                    if dx.abs() >= 35 && dx.abs() > dy.abs() {
+                    let near_arrow = start.x < 36 || start.x >= 444;
+                    let min_swipe = if near_arrow { 70 } else { 35 };
+                    if dx.abs() >= min_swipe && dx.abs() > dy.abs() {
                         let cooldown = Duration::from_millis(180);
                         if self
                             .last_swipe

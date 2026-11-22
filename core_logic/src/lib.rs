@@ -23,6 +23,7 @@ pub(crate) mod prelude {
 mod math;
 
 pub mod config;
+pub mod flash_format;
 pub mod geocoding;
 pub mod history;
 pub mod open_meteo;

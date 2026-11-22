@@ -1,4 +1,6 @@
-use std::{env, fs, path::Path};
+use std::{env, fs, io::Write, path::Path};
+
+use flate2::{write::GzEncoder, Compression};
 
 fn escape_rust_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
@@ -50,5 +52,14 @@ fn main() {
     let dest = Path::new(&out_dir).join("wifi_networks.rs");
     fs::write(&dest, content).expect("write wifi_networks.rs");
 
+    let page_path = Path::new("src").join("config_page.html");
+    let page = fs::read(&page_path).expect("read config_page.html");
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(&page).expect("gzip config_page.html");
+    let compressed = encoder.finish().expect("finish gzip config_page.html");
+    let gz_dest = Path::new(&out_dir).join("config_page.html.gz");
+    fs::write(&gz_dest, compressed).expect("write config_page.html.gz");
+
     println!("cargo:rerun-if-changed=../cache/station_config.json");
+    println!("cargo:rerun-if-changed=src/config_page.html");
 }
