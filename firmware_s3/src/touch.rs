@@ -92,6 +92,7 @@ pub struct Touch {
     last_sample: Instant,
     release_started: Option<Instant>,
     last_swipe: Option<Instant>,
+    last_diag: Option<Instant>,
     down_logged: bool,
     swipe_fired: bool,
     delay: Delay,
@@ -127,6 +128,7 @@ impl Touch {
             last_sample: Instant::now(),
             release_started: None,
             last_swipe: None,
+            last_diag: None,
             down_logged: false,
             swipe_fired: false,
             delay: Delay::new(),
@@ -137,24 +139,24 @@ impl Touch {
         self.calibration
     }
 
-    fn read_raw(&mut self) -> (u16, u16) {
-        let mut bx = [0xD0u8, 0x00, 0x00];
-        let mut by = [0x90u8, 0x00, 0x00];
+    fn read_channel(&mut self, cmd: u8) -> u16 {
+        let mut buf = [cmd, 0x00, 0x00];
         self.cs.set_low();
-        self.delay.delay_micros(25);
-        let _ = self.spi.transfer(&mut bx);
-        let _ = self.spi.transfer(&mut by);
+        self.delay.delay_micros(15);
+        let _ = self.spi.transfer(&mut buf);
         self.cs.set_high();
-        (unpack_xpt2046(&bx), unpack_xpt2046(&by))
+        self.delay.delay_micros(10);
+        unpack_xpt2046(&buf)
+    }
+
+    fn read_raw(&mut self) -> (u16, u16) {
+        let x = self.read_channel(0xD0);
+        let y = self.read_channel(0x90);
+        (x, y)
     }
 
     fn read_z1(&mut self) -> u16 {
-        let mut bz = [0xB0u8, 0x00, 0x00];
-        self.cs.set_low();
-        self.delay.delay_micros(25);
-        let _ = self.spi.transfer(&mut bz);
-        self.cs.set_high();
-        unpack_xpt2046(&bz)
+        self.read_channel(0xB0)
     }
 
     pub fn probe(&mut self) -> (bool, u16, u16, u16) {
@@ -165,10 +167,10 @@ impl Touch {
     }
 
     fn sample_median(&mut self) -> Option<(u16, u16)> {
-        let mut xs = [0u16; 5];
-        let mut ys = [0u16; 5];
+        let mut xs = [0u16; 7];
+        let mut ys = [0u16; 7];
         let mut count = 0usize;
-        for _ in 0..5 {
+        for _ in 0..7 {
             let (x, y) = self.read_raw();
             if !(20..=4075).contains(&x) || !(20..=4075).contains(&y) {
                 continue;
@@ -198,8 +200,7 @@ impl Touch {
     pub fn poll(&mut self) -> Option<TouchEvent> {
         let now = Instant::now();
         let irq_low = self.irq.is_low();
-        let z1 = self.read_z1();
-        let touched = irq_low || (25..4000).contains(&z1);
+        let touched = irq_low;
         if !touched {
             self.down_logged = false;
             if self.release_started.is_none() {
@@ -228,12 +229,12 @@ impl Touch {
                     let dy = end.y as i32 - start.y as i32;
                     if swipe_already_fired {
                         crate::uart_println(format_args!(
-                            "touch: up irq_low={} z1={} dx={} dy={} -> None (swipe already fired)",
-                            irq_low, z1, dx, dy
+                            "touch: up irq_low={} dx={} dy={} -> None (swipe already fired)",
+                            irq_low, dx, dy
                         ));
                         return None;
                     }
-                    let near_arrow = start.x < 36 || start.x >= 444;
+                    let near_arrow = start.x < 60 || start.x >= 420;
                     let min_swipe = if near_arrow { 70 } else { 35 };
                     if dx.abs() >= min_swipe && dx.abs() > dy.abs() {
                         let cooldown = Duration::from_millis(180);
@@ -242,34 +243,34 @@ impl Touch {
                             .is_some_and(|at| now.saturating_duration_since(at) < cooldown)
                         {
                             crate::uart_println(format_args!(
-                                "touch: up irq_low={} z1={} dx={} dy={} -> None",
-                                irq_low, z1, dx, dy
+                                "touch: up irq_low={} dx={} dy={} -> None",
+                                irq_low, dx, dy
                             ));
                             return None;
                         }
                         self.last_swipe = Some(now);
                         if dx < 0 {
                             crate::uart_println(format_args!(
-                                "touch: up irq_low={} z1={} dx={} dy={} -> SwipeLeft",
-                                irq_low, z1, dx, dy
+                                "touch: up irq_low={} dx={} dy={} -> SwipeLeft",
+                                irq_low, dx, dy
                             ));
                             return Some(TouchEvent::SwipeLeft);
                         }
                         crate::uart_println(format_args!(
-                            "touch: up irq_low={} z1={} dx={} dy={} -> SwipeRight",
-                            irq_low, z1, dx, dy
+                            "touch: up irq_low={} dx={} dy={} -> SwipeRight",
+                            irq_low, dx, dy
                         ));
                         return Some(TouchEvent::SwipeRight);
                     }
                     crate::uart_println(format_args!(
-                        "touch: up irq_low={} z1={} dx={} dy={} -> Tap",
-                        irq_low, z1, dx, dy
+                        "touch: up irq_low={} dx={} dy={} -> Tap",
+                        irq_low, dx, dy
                     ));
-                    return Some(TouchEvent::Tap(end));
+                    return Some(TouchEvent::Tap(start));
                 }
                 crate::uart_println(format_args!(
-                    "touch: up irq_low={} z1={} dx=0 dy=0 -> None",
-                    irq_low, z1
+                    "touch: up irq_low={} dx=0 dy=0 -> None",
+                    irq_low
                 ));
             }
             return None;
@@ -280,8 +281,8 @@ impl Touch {
             if let Some(point) = self.sample_point() {
                 if !self.down_logged {
                     crate::uart_println(format_args!(
-                        "touch: down irq_low={} z1={} raw=({}, {}) px=({}, {})",
-                        irq_low, z1, point.raw_x, point.raw_y, point.x, point.y
+                        "touch: down irq_low={} raw=({}, {}) px=({}, {})",
+                        irq_low, point.raw_x, point.raw_y, point.x, point.y
                     ));
                     self.down_logged = true;
                 }
@@ -291,6 +292,17 @@ impl Touch {
                 self.last_sample = now;
                 self.swipe_fired = false;
                 self.pressed = true;
+            } else if irq_low
+                && self.last_diag.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= Duration::from_millis(500)
+                })
+            {
+                let (rx, ry) = self.read_raw();
+                crate::uart_println(format_args!(
+                    "touch: diag rejected irq_low={} raw=({}, {})",
+                    irq_low, rx, ry
+                ));
+                self.last_diag = Some(now);
             }
             return None;
         }
@@ -308,14 +320,14 @@ impl Touch {
                             self.last_swipe = Some(now);
                             if dx < 0 {
                                 crate::uart_println(format_args!(
-                                    "touch: swipe irq_low={} z1={} dx={} dy={} -> SwipeLeft",
-                                    irq_low, z1, dx, dy
+                                    "touch: swipe irq_low={} dx={} dy={} -> SwipeLeft",
+                                    irq_low, dx, dy
                                 ));
                                 return Some(TouchEvent::SwipeLeft);
                             }
                             crate::uart_println(format_args!(
-                                "touch: swipe irq_low={} z1={} dx={} dy={} -> SwipeRight",
-                                irq_low, z1, dx, dy
+                                "touch: swipe irq_low={} dx={} dy={} -> SwipeRight",
+                                irq_low, dx, dy
                             ));
                             return Some(TouchEvent::SwipeRight);
                         }

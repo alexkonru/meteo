@@ -41,12 +41,12 @@ const CONTENT_W: u16 = 424;
 const CONTENT_Y: u16 = 34;
 const CONTENT_BOTTOM: u16 = 312;
 const GAP: u16 = 8;
-const NAV_ARROW_W: u16 = 28;
+const NAV_TOUCH_W: u16 = 60;
 const SPEAKER_X: u16 = CONTENT_X + CONTENT_W - 28;
 const SPEAKER_Y: u16 = 286;
 const PRESSURE_LINE_X: u16 = 32;
 const PRESSURE_LINE_MAX_W: u16 = 388;
-const ANIM_PARTICLES: usize = 10;
+const ANIM_PARTICLES: usize = 14;
 
 const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | ((b as u16) >> 3)
@@ -66,10 +66,25 @@ pub const COL_RED: u16 = rgb565(244, 63, 94);
 pub const COL_YELLOW: u16 = rgb565(251, 191, 36);
 pub const COL_GRAPH_BG: u16 = rgb565(13, 19, 32);
 const COL_WHITE: u16 = rgb565(255, 255, 255);
-const COL_ANIM_RAIN: u16 = rgb565(45, 78, 108);
-const COL_ANIM_SNOW: u16 = rgb565(82, 96, 118);
-const COL_ANIM_SOFT: u16 = rgb565(58, 72, 94);
+const COL_ANIM_RAIN: u16 = rgb565(72, 128, 178);
+const COL_ANIM_SNOW: u16 = rgb565(145, 175, 205);
+const COL_ANIM_CLOUD: u16 = rgb565(56, 76, 102);
+const COL_ANIM_SOFT: u16 = rgb565(92, 114, 142);
 const COL_QR_DARK: u16 = rgb565(0, 0, 0);
+
+const CLOUD_SMALL: [(i32, i32); 7] = [(6, 6), (4, 11), (2, 15), (1, 18), (0, 20), (0, 20), (2, 16)];
+const CLOUD_BIG: [(i32, i32); 10] = [
+    (10, 6),
+    (8, 10),
+    (5, 16),
+    (3, 21),
+    (2, 24),
+    (1, 26),
+    (0, 28),
+    (0, 28),
+    (1, 26),
+    (3, 22),
+];
 
 const SPEAKER_20X16: [&str; 16] = [
     "........##..........",
@@ -225,16 +240,16 @@ impl UiState {
             self.summary_on = !self.summary_on;
             return TouchAction::SummaryToggled(self.summary_on);
         }
-        if y >= CONTENT_Y && x < NAV_ARROW_W {
+        if y >= CONTENT_Y && x < NAV_TOUCH_W {
             self.screen = self.prev_screen();
             TouchAction::ScreenChanged(self.screen)
-        } else if y >= CONTENT_Y && x >= WIDTH - NAV_ARROW_W {
+        } else if y >= CONTENT_Y && x >= WIDTH - NAV_TOUCH_W {
             self.screen = self.next_screen();
             TouchAction::ScreenChanged(self.screen)
         } else {
             if self.screen == Screen::Slideshow
                 && y >= CONTENT_Y
-                && (NAV_ARROW_W..WIDTH - NAV_ARROW_W).contains(&x)
+                && (NAV_TOUCH_W..WIDTH - NAV_TOUCH_W).contains(&x)
             {
                 return TouchAction::NextPhoto;
             }
@@ -556,13 +571,14 @@ fn fitted_text(text: &str, fonts: &[&Font], w: u16) -> (String, usize) {
 
 fn animation_regions(screen: Screen) -> Option<(Rect, &'static [Rect])> {
     static MAIN_HYBRID_PROTECTED: [Rect; 3] = [
-        rect(34, 42, 144, 22, 0),
-        rect(36, 66, 192, 54, 0),
+        rect(34, 42, 92, 22, 0),
+        rect(46, 66, 172, 54, 0),
         rect(36, 120, 192, 22, 0),
     ];
-    static OUTDOOR_PROTECTED: [Rect; 3] = [
-        rect(28, 34, 424, 22, 0),
-        rect(28, 56, 188, 86, 0),
+    static OUTDOOR_PROTECTED: [Rect; 4] = [
+        rect(28, 34, 154, 22, 0),
+        rect(244, 34, 208, 22, 0),
+        rect(28, 56, 182, 86, 0),
         rect(218, 56, 234, 90, 0),
     ];
     match screen {
@@ -671,7 +687,7 @@ impl Backlight {
         let mut channel = ledc.channel::<LowSpeed>(channel::Number::Channel0, pin);
         let _ = channel.configure(channel::config::Config {
             timer: &*timer,
-            duty_pct: 15,
+            duty_pct: 0,
             drive_mode: DriveMode::PushPull,
         });
         Self { channel }
@@ -744,6 +760,8 @@ impl Display {
 
         display.reset(&mut delay);
         display.init_sequence(&mut delay);
+        display.fill_rect(0, 0, WIDTH, HEIGHT, COL_BG);
+        display.set_brightness(15);
         display
     }
 
@@ -917,7 +935,15 @@ impl Display {
 
     fn particle_extent(effect: AnimEffect, size: u8) -> (u16, u16) {
         match effect {
+            AnimEffect::Clouds => {
+                if size == 0 {
+                    (20, 7)
+                } else {
+                    (28, 10)
+                }
+            }
             AnimEffect::Rain => (3, size as u16),
+            AnimEffect::Snow => (size as u16, size as u16),
             AnimEffect::Off => (1, 1),
             _ => (size as u16, size as u16),
         }
@@ -937,6 +963,70 @@ impl Display {
                 && py >= area.y as i32
                 && py < area.y as i32 + area.h as i32
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hspan_masked(
+        &mut self,
+        x_start: i32,
+        y: i32,
+        width: i32,
+        color: u16,
+        zone: Rect,
+        protected: &[Rect],
+    ) -> bool {
+        if width <= 0 || y < zone.y as i32 || y >= zone.y as i32 + zone.h as i32 {
+            return false;
+        }
+        let zx0 = zone.x as i32;
+        let zx1 = zx0 + zone.w as i32;
+        let sx0 = x_start.max(zx0);
+        let sx1 = (x_start + width).min(zx1);
+        if sx0 >= sx1 {
+            return false;
+        }
+        let mut segs = [(0i32, 0i32); 8];
+        segs[0] = (sx0, sx1);
+        let mut seg_len = 1usize;
+
+        for area in protected {
+            let ay0 = area.y as i32;
+            let ay1 = ay0 + area.h as i32;
+            if y < ay0 || y >= ay1 {
+                continue;
+            }
+            let ax0 = area.x as i32;
+            let ax1 = ax0 + area.w as i32;
+            let mut next = [(0i32, 0i32); 8];
+            let mut next_len = 0usize;
+            for &(a, b) in &segs[..seg_len] {
+                if ax1 <= a || ax0 >= b {
+                    if next_len < next.len() {
+                        next[next_len] = (a, b);
+                        next_len += 1;
+                    }
+                } else {
+                    if a < ax0 && next_len < next.len() {
+                        next[next_len] = (a, ax0);
+                        next_len += 1;
+                    }
+                    if ax1 < b && next_len < next.len() {
+                        next[next_len] = (ax1, b);
+                        next_len += 1;
+                    }
+                }
+            }
+            segs = next;
+            seg_len = next_len;
+            if seg_len == 0 {
+                return false;
+            }
+        }
+
+        for &(a, b) in &segs[..seg_len] {
+            self.fill_rect(a as u16, y as u16, (b - a) as u16, 1, color);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -962,6 +1052,44 @@ impl Display {
                     }
                 }
             }
+            AnimEffect::Snow => {
+                if size >= 3 {
+                    for &(dx, dy) in &[(1, 0), (1, 1), (1, 2), (0, 1), (2, 1)] {
+                        let px = x as i32 + dx;
+                        let py = y as i32 + dy;
+                        if Self::pixel_allowed(px, py, zone, protected) {
+                            self.fill_rect(px as u16, py as u16, 1, 1, color);
+                            drawn = true;
+                        }
+                    }
+                } else {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let px = x as i32 + dx;
+                            let py = y as i32 + dy;
+                            if Self::pixel_allowed(px, py, zone, protected) {
+                                self.fill_rect(px as u16, py as u16, 1, 1, color);
+                                drawn = true;
+                            }
+                        }
+                    }
+                }
+            }
+            AnimEffect::Clouds => {
+                let rows: &[(i32, i32)] = if size == 0 { &CLOUD_SMALL } else { &CLOUD_BIG };
+                for (row, &(dx, w)) in rows.iter().enumerate() {
+                    if self.draw_hspan_masked(
+                        x as i32 + dx,
+                        y as i32 + row as i32,
+                        w,
+                        color,
+                        zone,
+                        protected,
+                    ) {
+                        drawn = true;
+                    }
+                }
+            }
             AnimEffect::Off => {}
             _ => {
                 for dy in 0..size as u16 {
@@ -982,9 +1110,9 @@ impl Display {
     fn spawn_particle(&mut self, effect: AnimEffect, zone: Rect, initial: bool) -> Particle {
         let (size, vx, vy) = match effect {
             AnimEffect::Snow => (
-                if self.random_unit() < 0.5 { 2 } else { 3 },
-                self.random_range(-0.2, 0.2),
-                self.random_range(0.25, 0.6),
+                if self.random_unit() < 0.45 { 2 } else { 3 },
+                self.random_range(-0.25, 0.25),
+                self.random_range(0.45, 0.90),
             ),
             AnimEffect::Rain => (
                 5 + (self.random_unit() * 3.0) as u8,
@@ -992,23 +1120,48 @@ impl Display {
                 self.random_range(1.4, 2.4),
             ),
             AnimEffect::Clouds => (
-                if self.random_unit() < 0.5 { 1 } else { 2 },
-                self.random_range(0.06, 0.18),
-                self.random_range(-0.02, 0.02),
+                if self.random_unit() < 0.5 { 0 } else { 1 },
+                self.random_range(0.30, 0.55),
+                0.0,
             ),
             AnimEffect::Stars => (if self.random_unit() < 0.7 { 1 } else { 2 }, 0.0, 0.0),
             AnimEffect::Off => (1, 0.0, 0.0),
         };
         let (extent_w, extent_h) = Self::particle_extent(effect, size);
-        let min_x = zone.x as f32 + 1.0;
-        let max_x = (zone.x + zone.w) as f32 - extent_w as f32 - 1.0;
-        let min_y = zone.y as f32 + 1.0;
-        let max_y = (zone.y + zone.h) as f32 - extent_h as f32 - 1.0;
-        let x = self.random_range(min_x, max_x.max(min_x));
-        let y = if initial {
-            self.random_range(min_y, max_y.max(min_y))
-        } else {
-            min_y
+        let min_x = zone.x as f32;
+        let max_x = (zone.x + zone.w) as f32 - extent_w as f32;
+        let min_y = zone.y as f32;
+        let max_y = (zone.y + zone.h) as f32 - extent_h as f32;
+        let (x, y) = match effect {
+            AnimEffect::Clouds => {
+                let cx = if initial {
+                    self.random_range(min_x, max_x.max(min_x))
+                } else {
+                    zone.x as f32 - extent_w as f32 + 2.0
+                };
+                let band_y0 = (zone.y + zone.h)
+                    .saturating_sub(extent_h + 22)
+                    .max(zone.y + 2);
+                let band_y1 = (zone.y + zone.h).saturating_sub(extent_h + 2).max(band_y0);
+                let cy = if self.random_unit() < 0.3 {
+                    self.random_range((zone.y + 2) as f32, (zone.y + 8) as f32)
+                } else {
+                    self.random_range(band_y0 as f32, band_y1 as f32)
+                };
+                (cx, cy)
+            }
+            AnimEffect::Stars => (
+                self.random_range(min_x, max_x.max(min_x)),
+                self.random_range(min_y, max_y.max(min_y)),
+            ),
+            AnimEffect::Snow | AnimEffect::Rain | AnimEffect::Off => (
+                self.random_range(min_x, max_x.max(min_x)),
+                if initial {
+                    self.random_range(min_y, max_y.max(min_y))
+                } else {
+                    min_y
+                },
+            ),
         };
         Particle {
             x,
@@ -1067,20 +1220,19 @@ impl Display {
             return;
         }
         let speed = (config.animation_speed_pct as f32 / 60.0).max(0.1);
-        for index in 0..self.particles.len() {
+        let active_count = if effect == AnimEffect::Clouds {
+            3.min(self.particles.len())
+        } else {
+            self.particles.len()
+        };
+        for index in 0..active_count {
             let mut particle = self.particles[index];
-            if particle.drawn {
-                self.draw_particle_masked(
-                    effect,
-                    particle.prev_x,
-                    particle.prev_y,
-                    particle.size,
-                    particle.prev_bg,
-                    zone,
-                    protected,
-                );
-                particle.drawn = false;
-            }
+            let old_drawn = particle.drawn;
+            let old_x = particle.prev_x;
+            let old_y = particle.prev_y;
+            let old_size = particle.size;
+            let old_bg = particle.prev_bg;
+
             particle.phase = particle.phase.wrapping_add(1);
             match effect {
                 AnimEffect::Snow => {
@@ -1088,31 +1240,61 @@ impl Display {
                     particle.y += particle.vy * speed;
                     particle.x += libm::sinf(particle.phase as f32 * 0.17) * 0.15;
                 }
-                AnimEffect::Rain => {
-                    particle.x += particle.vx * speed;
-                    particle.y += particle.vy * speed;
-                }
-                AnimEffect::Clouds => {
+                AnimEffect::Rain | AnimEffect::Clouds => {
                     particle.x += particle.vx * speed;
                     particle.y += particle.vy * speed;
                 }
                 AnimEffect::Stars | AnimEffect::Off => {}
             }
+
             let (extent_w, extent_h) = Self::particle_extent(effect, particle.size);
             let min_x = zone.x as f32;
             let max_x = (zone.x + zone.w) as f32 - extent_w as f32;
             let min_y = zone.y as f32;
             let max_y = (zone.y + zone.h) as f32 - extent_h as f32;
-            if particle.x < min_x || particle.x > max_x || particle.y < min_y || particle.y > max_y
-            {
-                particle = self.spawn_particle(effect, zone, false);
+            if matches!(effect, AnimEffect::Snow | AnimEffect::Rain) {
+                if particle.x < min_x {
+                    particle.x = max_x;
+                } else if particle.x > max_x {
+                    particle.x = min_x;
+                }
             }
+            let out_of_bounds = match effect {
+                AnimEffect::Clouds => particle.x > (zone.x + zone.w) as f32,
+                AnimEffect::Snow | AnimEffect::Rain => particle.y < min_y || particle.y > max_y,
+                AnimEffect::Stars | AnimEffect::Off => false,
+            };
+
+            if out_of_bounds {
+                if old_drawn {
+                    self.draw_particle_masked(
+                        effect, old_x, old_y, old_size, old_bg, zone, protected,
+                    );
+                }
+                particle = self.spawn_particle(effect, zone, false);
+            } else {
+                let next_px = libm::roundf(particle.x) as i16;
+                let next_py = libm::roundf(particle.y) as i16;
+                if old_drawn && next_px == old_x && next_py == old_y && effect != AnimEffect::Stars
+                {
+                    self.particles[index] = particle;
+                    continue;
+                }
+                if old_drawn {
+                    self.draw_particle_masked(
+                        effect, old_x, old_y, old_size, old_bg, zone, protected,
+                    );
+                    particle.drawn = false;
+                }
+            }
+
             let px = libm::roundf(particle.x) as i16;
             let py = libm::roundf(particle.y) as i16;
             let color = match effect {
                 AnimEffect::Rain => COL_ANIM_RAIN,
                 AnimEffect::Snow => COL_ANIM_SNOW,
-                AnimEffect::Clouds | AnimEffect::Stars => COL_ANIM_SOFT,
+                AnimEffect::Clouds => COL_ANIM_CLOUD,
+                AnimEffect::Stars => COL_ANIM_SOFT,
                 AnimEffect::Off => COL_BG,
             };
             let visible = effect != AnimEffect::Stars || particle.phase % 12 < 7;
@@ -1140,7 +1322,7 @@ impl Display {
             }
             _ => {}
         }
-        self.fill_rect(0, 28, WIDTH, CONTENT_Y - 28, COL_BG);
+        self.fill_rect(0, 28, WIDTH, 8, COL_BG);
         self.fill_rect(0, 36, CONTENT_X, HEIGHT - 36, COL_BG);
         self.fill_rect(
             CONTENT_X + CONTENT_W,
@@ -1423,20 +1605,20 @@ impl Display {
         }
         if status == 2 {
             self.render_text(
-                20,
+                22,
                 8,
-                70,
+                60,
                 18,
-                "- Нет сети",
+                "Нет сети",
                 &FONT_13_REG,
                 COL_RED,
                 COL_BG,
                 Align::Left,
             );
             self.render_text_fit(
-                92,
+                84,
                 8,
-                54,
+                62,
                 18,
                 location,
                 &[&FONT_13_REG],

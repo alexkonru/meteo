@@ -30,11 +30,13 @@ use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::rmt::{Channel, PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator};
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
-use esp_hal::uart::{Config as UartConfig, Uart, UartTx};
+use esp_hal::uart::{Config as UartConfig, Uart};
 use esp_hal::{clock::CpuClock, init, ram, Blocking, Config as HalConfig};
 use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig as WifiStationConfig;
-use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, Interface, WifiController};
+use esp_radio::wifi::{
+    AuthenticationMethod, Config as WifiConfig, Interface, PowerSaveMode, WifiController,
+};
 use esp_sync::RawMutex as EspRawMutex;
 use static_cell::StaticCell;
 
@@ -120,9 +122,9 @@ pub(crate) fn uart_println(args: fmt::Arguments) {
         line.len += 1;
     }
     line.bytes[line.len] = 0;
-    UART.lock(|_| unsafe {
+    unsafe {
         esp_rom_printf(c"%s".as_ptr(), line.bytes.as_ptr());
-    });
+    }
 }
 
 const UART_BAUD: u32 = 115_200;
@@ -130,8 +132,8 @@ const UART_BAUD: u32 = 115_200;
 const AHT20_ADDR: u8 = 0x38;
 const BMP280_ADDR: u8 = 0x77;
 const UDP_PORT: u16 = 4210;
-/// esp-radio uses 0.25 dBm units: 68 × 0.25 = 17 dBm.
-const WIFI_MAX_TX_POWER: i8 = 68;
+/// esp-radio uses 0.25 dBm units: 78 × 0.25 = 19.5 dBm.
+const WIFI_MAX_TX_POWER: i8 = 78;
 
 include!(concat!(env!("OUT_DIR"), "/wifi_networks.rs"));
 
@@ -139,8 +141,7 @@ static WIFI_STATUS: AtomicU8 = AtomicU8::new(0);
 static SENSOR_CHANNEL: SyncChannel<EspRawMutex, String, 4> = SyncChannel::new();
 static ONEWIRE_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 static ONEWIRE_FAILURES: AtomicU32 = AtomicU32::new(0);
-static UART: BlockingMutex<EspRawMutex, RefCell<Option<UartTx<'static, Blocking>>>> =
-    BlockingMutex::new(RefCell::new(None));
+static REPORT_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct TimeSync {
@@ -158,6 +159,9 @@ static CONFIG_REVISION: AtomicU32 = AtomicU32::new(0);
 static PHOTO_REVISION: AtomicU32 = AtomicU32::new(0);
 static WEATHER_WAKE: Signal<EspRawMutex, ()> = Signal::new();
 static WIFI_WAKE: Signal<EspRawMutex, ()> = Signal::new();
+static NARODMON_WAKE: Signal<EspRawMutex, ()> = Signal::new();
+static NARODMON_STATUS: BlockingMutex<EspRawMutex, RefCell<String>> =
+    BlockingMutex::new(RefCell::new(String::new()));
 
 fn now_unix() -> Option<u64> {
     TIME_SYNC.lock(|cell| {
@@ -166,6 +170,44 @@ fn now_unix() -> Option<u64> {
                 .saturating_add(sync.synced_at.elapsed().as_secs())
         })
     })
+}
+
+fn set_narodmon_status(status: &str) {
+    let clean: String = status
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .take(64)
+        .collect();
+    NARODMON_STATUS.lock(|cell| *cell.borrow_mut() = clean);
+}
+
+fn narodmon_status() -> String {
+    NARODMON_STATUS.lock(|cell| {
+        let s = cell.borrow();
+        if s.is_empty() {
+            String::from("выкл")
+        } else {
+            s.clone()
+        }
+    })
+}
+
+pub(crate) fn station_mac_hex(stack: Stack<'_>) -> String {
+    let raw = format!("{}", stack.hardware_address());
+    let mut out = String::with_capacity(12);
+    for ch in raw.chars() {
+        if ch.is_ascii_hexdigit() {
+            out.push(ch.to_ascii_uppercase());
+        }
+    }
+    if out.len() == 12 {
+        out
+    } else {
+        String::from("000000000000")
+    }
 }
 
 fn default_firmware_config() -> StationConfig {
@@ -238,6 +280,13 @@ pub(crate) fn web_save_config(mut config: StationConfig) -> Result<u32, &'static
         config.wifi_ssid.clear();
         config.wifi_password.clear();
     }
+    config.narodmon_interval_sec = config.narodmon_interval_sec.clamp(300, 3600);
+    let trimmed_name = String::from(config.narodmon_device_name.trim());
+    config.narodmon_device_name = if trimmed_name.is_empty() {
+        String::from("MeteoS3")
+    } else {
+        trimmed_name.chars().take(24).collect()
+    };
     config.validate().map_err(|error| {
         let reason = config_error_reason(error);
         uart_println(format_args!("web: config validation failed: {reason}"));
@@ -247,6 +296,9 @@ pub(crate) fn web_save_config(mut config: StationConfig) -> Result<u32, &'static
         return Err("at least one screen is required");
     }
     let previous = config_snapshot();
+    let narodmon_changed = previous.narodmon_enabled != config.narodmon_enabled
+        || previous.narodmon_device_name != config.narodmon_device_name
+        || previous.narodmon_interval_sec != config.narodmon_interval_sec;
     let generation = storage::save_config(&config).map_err(|error| {
         uart_println(format_args!(
             "storage: config save failed: {}",
@@ -263,6 +315,9 @@ pub(crate) fn web_save_config(mut config: StationConfig) -> Result<u32, &'static
     let outdoor_source_changed =
         previous.outdoor_sensor_installed != config.outdoor_sensor_installed;
     set_ram_config(config);
+    if narodmon_changed {
+        NARODMON_WAKE.signal(());
+    }
     CONFIG_REVISION.fetch_add(1, Ordering::Relaxed);
     if weather_changed || outdoor_source_changed {
         WEATHER_WAKE.signal(());
@@ -356,6 +411,8 @@ pub(crate) fn web_status_json(stack: Stack<'_>) -> String {
     let ip = station_ip(stack)
         .map(|octets| format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]))
         .unwrap_or_default();
+    let mac = station_mac_hex(stack);
+    let nm_status = narodmon_status();
     let forecast = FORECAST_VIEW.lock(|cell| cell.get());
     let (hours, days, aqi) = forecast
         .map(|view| {
@@ -367,14 +424,16 @@ pub(crate) fn web_status_json(stack: Stack<'_>) -> String {
         })
         .unwrap_or((0, 0, u16::MAX));
     format!(
-        "{{\"wifi_status\":{},\"ip\":\"{}\",\"heap_free\":{},\"forecast_loaded\":{},\"hours\":{},\"days\":{},\"aqi\":{},\"unix\":{}}}",
+        "{{\"wifi_status\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"heap_free\":{},\"forecast_loaded\":{},\"hours\":{},\"days\":{},\"aqi\":{},\"narodmon_status\":\"{}\",\"unix\":{}}}",
         WIFI_STATUS.load(Ordering::Relaxed),
         ip,
+        mac,
         esp_alloc::HEAP.free(),
         forecast.is_some(),
         hours,
         days,
         aqi,
+        nm_status,
         now_unix().unwrap_or(0)
     )
 }
@@ -400,7 +459,7 @@ fn ow_delay_us(delay: &mut Delay, us: u32) {
 fn onewire_reset(wire: &mut Flex, delay: &mut Delay) -> bool {
     wire.set_high();
     ow_delay_us(delay, 100);
-    let idle = wire.is_high();
+    let _idle = wire.is_high();
 
     wire.set_low();
     ow_delay_us(delay, 480);
@@ -414,7 +473,6 @@ fn onewire_reset(wire: &mut Flex, delay: &mut Delay) -> bool {
     if !presence {
         ONEWIRE_FAILURES.fetch_add(1, Ordering::Relaxed);
     }
-    uart_println(format_args!("1wire: idle={} presence={}", idle, presence));
     presence
 }
 
@@ -505,7 +563,6 @@ fn ds18b20_read_temperature(wire: &mut Flex<'_>, delay: &mut Delay) -> Result<f3
     for byte in scratchpad.iter_mut() {
         *byte = read_byte(wire, delay);
     }
-    uart_println(format_args!("1wire: scratchpad={:02X?}", scratchpad));
     if scratchpad == [0u8; 9] || scratchpad == [0xFFu8; 9] {
         return Err("ds18b20 invalid scratchpad");
     }
@@ -548,7 +605,6 @@ async fn read_aht20(i2c: &mut I2c<'_, esp_hal::Blocking>) -> Result<(f32, f32), 
         Timer::after(EmbassyDuration::from_millis(50)).await;
         i2c.read(AHT20_ADDR, &mut buf)?;
     }
-    uart_println(format_args!("aht20 raw: {:02X?}", buf));
     if (buf[0] & 0x80) != 0 {
         return Err(SensorError::Status);
     }
@@ -558,12 +614,6 @@ async fn read_aht20(i2c: &mut I2c<'_, esp_hal::Blocking>) -> Result<(f32, f32), 
     let temp_c = (raw_temp as f32) * 200.0 / 1_048_576.0 - 50.0;
     LAST_AHT_TEMP.lock(|t| t.set(Some(temp_c)));
     LAST_AHT_HUMIDITY.lock(|h| h.set(Some(humidity_pct)));
-    uart_println(format_args!(
-        "aht20 temp={:.1}C humidity={:.1}% | bmp280 temp={:.1}C",
-        temp_c,
-        humidity_pct,
-        LAST_BMP_TEMP.lock(|t| t.get().unwrap_or(0.0))
-    ));
     Ok((temp_c, humidity_pct))
 }
 
@@ -615,7 +665,6 @@ async fn read_bmp280(
             _ => return Err(e.into()),
         }
     }
-    uart_println(format_args!("bmp280 raw: {:02X?}", raw));
 
     let adc_p = ((raw[0] as u32) << 12) | ((raw[1] as u32) << 4) | ((raw[2] as u32) >> 4);
     let adc_t = ((raw[3] as u32) << 12) | ((raw[4] as u32) << 4) | ((raw[5] as u32) >> 4);
@@ -646,10 +695,6 @@ async fn read_bmp280(
     } else {
         0.0
     };
-    uart_println(format_args!(
-        "bmp280 temp={:.1}C pressure={:.1}hPa adc_t={:.0} adc_p={:.0}",
-        bmp_temp_c, pressure_hpa, adc_t, adc_p
-    ));
     LAST_BMP_TEMP.lock(|t| t.set(Some(bmp_temp_c as f32)));
     Ok((pressure_hpa as f32, bmp_temp_c as f32))
 }
@@ -776,18 +821,32 @@ fn valid_network(ssid: &str) -> bool {
     !ssid.is_empty() && !ssid.starts_with("ИМЯ_СЕТИ_")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TryResult {
+    Connected,
+    ApPresentFailed,
+    ApNotFound,
+}
+
 async fn try_network(
     wifi: &mut WifiController<'_>,
     stack: Stack<'_>,
     ssid: &str,
     password: &str,
     auth_method: AuthenticationMethod,
+    tx_power: i8,
     attempts: u8,
-) -> bool {
+) -> TryResult {
+    let mut ap_seen = false;
     for attempt in 1..=attempts {
+        let current_auth = if attempt == 2 && auth_method == AuthenticationMethod::WpaWpa2Personal {
+            AuthenticationMethod::Wpa2Personal
+        } else {
+            auth_method
+        };
         uart_println(format_args!(
-            "wifi: trying SSID '{}' auth={:?} attempt={}/{}",
-            ssid, auth_method, attempt, attempts
+            "wifi: trying SSID '{}' auth={:?} tx={} attempt={}/{}",
+            ssid, current_auth, tx_power, attempt, attempts
         ));
         if attempt > 1 {
             let _ = with_timeout(EmbassyDuration::from_secs(2), async {
@@ -801,70 +860,121 @@ async fn try_network(
             WifiStationConfig::default()
                 .with_ssid(ssid)
                 .with_password(password.into())
-                .with_auth_method(auth_method),
+                .with_auth_method(current_auth),
         );
         if let Err(error) = wifi.set_config(&config) {
             uart_println(format_args!(
                 "wifi: set_config failed auth={:?} attempt={}/{}: {:?}",
-                auth_method, attempt, attempts, error
+                current_auth, attempt, attempts, error
             ));
-            return false;
+            return TryResult::ApPresentFailed;
+        }
+        if let Err(error) = wifi.set_max_tx_power(tx_power) {
+            uart_println(format_args!(
+                "wifi: set_max_tx_power({tx_power}) failed: {:?}",
+                error
+            ));
         }
 
         match with_timeout(EmbassyDuration::from_secs(10), wifi.connect_async()).await {
             Some(Ok(_)) => {
+                ap_seen = true;
                 match with_timeout(EmbassyDuration::from_secs(15), stack.wait_config_up()).await {
                     Some(()) => {
                         uart_println(format_args!(
-                            "wifi: connected to '{}' auth={:?} attempt={}/{} ip={:?}",
+                            "wifi: connected to '{}' auth={:?} tx={} attempt={}/{} ip={:?}",
                             ssid,
-                            auth_method,
+                            current_auth,
+                            tx_power,
                             attempt,
                             attempts,
                             stack.config_v4()
                         ));
-                        return true;
+                        return TryResult::Connected;
                     }
                     None => {
                         uart_println(format_args!(
                             "wifi: '{}' connected, but no IP auth={:?} attempt={}/{}",
-                            ssid, auth_method, attempt, attempts
+                            ssid, current_auth, attempt, attempts
                         ));
                     }
                 }
             }
             Some(Err(error)) => {
+                let detail = format!("{:?}", error);
                 uart_println(format_args!(
-                    "wifi: connect to '{}' failed auth={:?} attempt={}/{}: {:?}",
-                    ssid, auth_method, attempt, attempts, error
+                    "wifi: connect to '{}' failed auth={:?} attempt={}/{}: {}",
+                    ssid, current_auth, attempt, attempts, detail
                 ));
+                if detail.contains("NoAccessPointFound") {
+                    return TryResult::ApNotFound;
+                }
+                ap_seen = true;
             }
             None => {
                 uart_println(format_args!(
                     "wifi: connect to '{}' timed out auth={:?} attempt={}/{}",
-                    ssid, auth_method, attempt, attempts
+                    ssid, current_auth, attempt, attempts
                 ));
+                ap_seen = true;
             }
         }
         if attempt < attempts {
-            Timer::after(EmbassyDuration::from_millis(600)).await;
+            Timer::after(EmbassyDuration::from_millis(1500)).await;
         }
     }
-    false
+    if ap_seen {
+        TryResult::ApPresentFailed
+    } else {
+        TryResult::ApNotFound
+    }
 }
 
-async fn connect_candidates(wifi: &mut WifiController<'_>, stack: Stack<'_>) -> bool {
+async fn connect_candidates(
+    wifi: &mut WifiController<'_>,
+    stack: Stack<'_>,
+    tx_power: i8,
+    last_present_ssid: &mut Option<String>,
+) -> bool {
     let config = config_snapshot();
     let networks = effective_wifi_networks(&config);
-    uart_println(format_args!("wifi: scanning"));
 
+    if let Some(known_ssid) = last_present_ssid.clone() {
+        if let Some((_, password)) = networks
+            .iter()
+            .find(|(ssid, _)| *ssid == known_ssid && valid_network(ssid))
+        {
+            match try_network(
+                wifi,
+                stack,
+                &known_ssid,
+                password,
+                AuthenticationMethod::WpaWpa2Personal,
+                tx_power,
+                2,
+            )
+            .await
+            {
+                TryResult::Connected => return true,
+                TryResult::ApPresentFailed => return false,
+                TryResult::ApNotFound => {
+                    uart_println(format_args!(
+                        "wifi: '{}' no longer in range, scanning",
+                        known_ssid
+                    ));
+                    *last_present_ssid = None;
+                }
+            }
+        } else {
+            *last_present_ssid = None;
+        }
+    }
+
+    let _ = wifi.set_max_tx_power(tx_power);
+    uart_println(format_args!("wifi: scanning (tx={tx_power})"));
+    let scan_cfg = ScanConfig::default().with_max(20);
     let mut found: Vec<(String, String, i8, AuthenticationMethod)> = Vec::new();
-    match with_timeout(
-        EmbassyDuration::from_secs(8),
-        wifi.scan_async(&ScanConfig::default()),
-    )
-    .await
-    {
+    match with_timeout(EmbassyDuration::from_secs(8), wifi.scan_async(&scan_cfg)).await {
         Some(Ok(access_points)) => {
             let mut scanned = 0usize;
             for ap in access_points {
@@ -901,33 +1011,45 @@ async fn connect_candidates(wifi: &mut WifiController<'_>, stack: Stack<'_>) -> 
     Timer::after(EmbassyDuration::from_millis(150)).await;
 
     found.sort_by_key(|entry| core::cmp::Reverse(entry.2));
-
     for (ssid, password, _, auth_method) in &found {
-        if try_network(wifi, stack, ssid, password, *auth_method, 2).await {
-            return true;
+        match try_network(wifi, stack, ssid, password, *auth_method, tx_power, 2).await {
+            TryResult::Connected => {
+                *last_present_ssid = Some(ssid.clone());
+                return true;
+            }
+            TryResult::ApPresentFailed => {
+                *last_present_ssid = Some(ssid.clone());
+                return false;
+            }
+            TryResult::ApNotFound => {}
         }
     }
 
     if found.is_empty() {
-        uart_println(format_args!(
-            "wifi: no saved AP in scan, trying {} saved network(s) directly",
-            networks.len()
-        ));
         for (ssid, password) in &networks {
             if !valid_network(ssid) {
                 continue;
             }
-            if try_network(
+            match try_network(
                 wifi,
                 stack,
                 ssid,
                 password,
                 AuthenticationMethod::WpaWpa2Personal,
+                tx_power,
                 2,
             )
             .await
             {
-                return true;
+                TryResult::Connected => {
+                    *last_present_ssid = Some(ssid.clone());
+                    return true;
+                }
+                TryResult::ApPresentFailed => {
+                    *last_present_ssid = Some(ssid.clone());
+                    return false;
+                }
+                TryResult::ApNotFound => {}
             }
         }
     }
@@ -958,7 +1080,12 @@ async fn net_task(mut runner: Runner<'static, Interface>) {
 
 #[embassy_executor::task]
 async fn wifi_task(mut wifi: WifiController<'static>, stack: Stack<'static>) -> ! {
-    let connected = connect_candidates(&mut wifi, stack).await;
+    const TX_LEVELS: [i8; 3] = [78, 72, 64];
+    let mut tx_idx: usize = 0;
+    let mut last_present_ssid: Option<String> = None;
+
+    let connected =
+        connect_candidates(&mut wifi, stack, TX_LEVELS[tx_idx], &mut last_present_ssid).await;
     WIFI_STATUS.store(if connected { 1 } else { 2 }, Ordering::Relaxed);
 
     let socket = make_udp_socket(stack);
@@ -970,8 +1097,10 @@ async fn wifi_task(mut wifi: WifiController<'static>, stack: Stack<'static>) -> 
 
     loop {
         if (!wifi.is_connected() || !stack.is_config_up()) && Instant::now() >= next_reconnect {
-            uart_println(format_args!("wifi: disconnected, reconnecting"));
-            let connected = connect_candidates(&mut wifi, stack).await;
+            tx_idx = (tx_idx + 1) % TX_LEVELS.len();
+            let connected =
+                connect_candidates(&mut wifi, stack, TX_LEVELS[tx_idx], &mut last_present_ssid)
+                    .await;
             WIFI_STATUS.store(if connected { 1 } else { 2 }, Ordering::Relaxed);
             if connected {
                 reconnect_delay = 2;
@@ -997,6 +1126,8 @@ async fn wifi_task(mut wifi: WifiController<'static>, stack: Stack<'static>) -> 
                 uart_println(format_args!("wifi: config changed, reconnecting"));
                 let _ = wifi.disconnect_async().await;
                 WIFI_STATUS.store(2, Ordering::Relaxed);
+                last_present_ssid = None;
+                tx_idx = 0;
                 reconnect_delay = 2;
                 next_reconnect = Instant::now();
             }
@@ -1050,7 +1181,12 @@ fn publish_sensor_payload() {
         )
     };
     if written.is_ok() {
-        uart_println(format_args!("{}", payload));
+        let report_count = REPORT_COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if report_count.is_multiple_of(5) {
+            uart_println(format_args!("{}", payload));
+        }
         let _ = SENSOR_CHANNEL.try_send(payload);
     }
 }
@@ -1154,17 +1290,18 @@ async fn time_weather_task(stack: Stack<'static>) -> ! {
         }
 
         let config = config_snapshot();
-        let unix = sntp_sync(&stack).await;
-        TIME_SYNC.lock(|cell| {
-            cell.set(unix.map(|unix| TimeSync {
-                unix_seconds: unix,
-                synced_at: Instant::now(),
-            }))
-        });
+        if let Some(unix) = sntp_sync(&stack).await {
+            TIME_SYNC.lock(|cell| {
+                cell.set(Some(TimeSync {
+                    unix_seconds: unix,
+                    synced_at: Instant::now(),
+                }))
+            });
+        }
 
         let mut fetched = false;
         for attempt in 1..=3u8 {
-            match fetch_forecast(stack, unix.unwrap_or(0), &config).await {
+            match fetch_forecast(stack, now_unix().unwrap_or(0), &config).await {
                 Ok(snapshot) => {
                     let effective_unix = now_unix().unwrap_or(0);
                     let fetched_at = DateTime::<Utc>::from_timestamp(effective_unix as i64, 0)
@@ -1315,6 +1452,175 @@ async fn tcp_write_all(socket: &mut TcpSocket<'_>, mut data: &[u8]) -> Result<()
         data = &data[written..];
     }
     Ok(())
+}
+
+fn build_narodmon_payload(
+    mac: &str,
+    device_name: &str,
+    indoor_c: Option<f32>,
+    outdoor_c: Option<f32>,
+    humidity_pct: Option<f32>,
+    pressure_hpa: Option<f32>,
+) -> Option<String> {
+    let safe_name: String = device_name
+        .chars()
+        .filter(|&c| c != '#' && c != '\r' && c != '\n')
+        .take(24)
+        .collect();
+    let name = if safe_name.is_empty() {
+        "MeteoS3"
+    } else {
+        safe_name.as_str()
+    };
+
+    let mut payload = format!("#{mac}#{name}\n");
+    let mut sensors = 0u8;
+
+    if let Some(t) = indoor_c.filter(|v| (-40.0..=85.0).contains(v)) {
+        let _ = writeln!(payload, "#T1#{t:.1}#Дом");
+        sensors += 1;
+    }
+    if let Some(t) = outdoor_c.filter(|v| (-60.0..=85.0).contains(v)) {
+        let _ = writeln!(payload, "#T2#{t:.1}#Улица");
+        sensors += 1;
+    }
+    if let Some(h) = humidity_pct.filter(|v| (1.0..=100.0).contains(v)) {
+        let _ = writeln!(payload, "#H1#{h:.1}#Влажность");
+        sensors += 1;
+    }
+    if let Some(p) = pressure_hpa.filter(|v| (850.0..=1100.0).contains(v)) {
+        let _ = writeln!(payload, "#P1#{p:.1}#Давление");
+        sensors += 1;
+    }
+
+    if sensors == 0 {
+        return None;
+    }
+    payload.push_str("##\n");
+    Some(payload)
+}
+
+async fn send_narodmon(stack: Stack<'static>, payload: &str) -> Result<String, &'static str> {
+    let addresses = with_timeout(
+        EmbassyDuration::from_secs(6),
+        stack.dns_query("narodmon.ru", DnsQueryType::A),
+    )
+    .await
+    .ok_or("DNS timeout")?
+    .map_err(|_| "DNS error")?;
+    let ip = *addresses.first().ok_or("no DNS addr")?;
+
+    let mut rx_buf = vec![0u8; 256];
+    let mut tx_buf = vec![0u8; 512];
+    let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+    socket.set_timeout(Some(EmbassyDuration::from_secs(8)));
+    with_timeout(
+        EmbassyDuration::from_secs(8),
+        socket.connect(IpEndpoint::new(ip, 8283)),
+    )
+    .await
+    .ok_or("connect timeout")?
+    .map_err(|_| "connect error")?;
+
+    tcp_write_all(&mut socket, payload.as_bytes()).await?;
+    socket.flush().await.map_err(|_| "flush error")?;
+
+    let mut reply = [0u8; 128];
+    let reply_text =
+        match with_timeout(EmbassyDuration::from_secs(5), socket.read(&mut reply)).await {
+            Some(Ok(n)) if n > 0 => core::str::from_utf8(&reply[..n])
+                .unwrap_or("OK")
+                .trim()
+                .into(),
+            _ => String::from("OK"),
+        };
+    socket.abort();
+    Ok(reply_text)
+}
+
+#[embassy_executor::task]
+async fn narodmon_task(stack: Stack<'static>) -> ! {
+    let mut last_ok_at: Option<Instant> = None;
+
+    loop {
+        let config = config_snapshot();
+        if !config.narodmon_enabled {
+            set_narodmon_status("выкл");
+            NARODMON_WAKE.wait().await;
+            continue;
+        }
+
+        if !stack.is_config_up() {
+            set_narodmon_status("нет сети");
+            select(
+                Timer::after(EmbassyDuration::from_secs(5)),
+                NARODMON_WAKE.wait(),
+            )
+            .await;
+            continue;
+        }
+
+        let interval = config.narodmon_interval_sec.clamp(300, 3600) as u64;
+        if let Some(prev) = last_ok_at {
+            let elapsed = prev.elapsed().as_secs();
+            if elapsed < interval {
+                let wait_secs = interval - elapsed;
+                select(
+                    Timer::after(EmbassyDuration::from_secs(wait_secs)),
+                    NARODMON_WAKE.wait(),
+                )
+                .await;
+                continue;
+            }
+        }
+
+        let mac = station_mac_hex(stack);
+        let indoor_c = LAST_AHT_TEMP.lock(|cell| cell.get());
+        let outdoor_c = LAST_OUTDOOR_TEMP.lock(|cell| cell.get());
+        let humidity_pct = LAST_AHT_HUMIDITY.lock(|cell| cell.get());
+        let pressure_hpa = LAST_PRESSURE_HPA.lock(|cell| cell.get());
+
+        if let Some(payload) = build_narodmon_payload(
+            &mac,
+            &config.narodmon_device_name,
+            indoor_c,
+            outdoor_c,
+            humidity_pct,
+            pressure_hpa,
+        ) {
+            match send_narodmon(stack, &payload).await {
+                Ok(reply) => {
+                    last_ok_at = Some(Instant::now());
+                    set_narodmon_status(&reply);
+                    uart_println(format_args!("narodmon: sent mac={mac} reply='{reply}'"));
+                }
+                Err(error) => {
+                    set_narodmon_status(error);
+                    uart_println(format_args!("narodmon: send failed: {error}"));
+                    select(
+                        Timer::after(EmbassyDuration::from_secs(60)),
+                        NARODMON_WAKE.wait(),
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        } else {
+            set_narodmon_status("нет данных датчиков");
+            select(
+                Timer::after(EmbassyDuration::from_secs(15)),
+                NARODMON_WAKE.wait(),
+            )
+            .await;
+            continue;
+        }
+
+        select(
+            Timer::after(EmbassyDuration::from_secs(interval)),
+            NARODMON_WAKE.wait(),
+        )
+        .await;
+    }
 }
 
 fn is_chunked(headers: &[u8]) -> bool {
@@ -1809,15 +2115,13 @@ async fn main(spawner: Spawner) -> ! {
     let peripherals = init(HalConfig::default().with_cpu_clock(CpuClock::max()));
     let mut delay = Delay::new();
 
-    let uart = Uart::new(
+    let _uart = Uart::new(
         peripherals.UART0,
         UartConfig::default().with_baudrate(UART_BAUD),
     )
     .unwrap()
     .with_rx(peripherals.GPIO44)
     .with_tx(peripherals.GPIO43);
-    let (_uart_rx, uart_tx) = uart.split();
-    UART.lock(|slot| *slot.borrow_mut() = Some(uart_tx));
 
     uart_println(format_args!(
         "meteo_firmware_s3: start reset={:?}",
@@ -2158,6 +2462,12 @@ async fn main(spawner: Spawner) -> ! {
 
     uart_println(format_args!("wifi: init radio"));
     let mut wifi = WifiController::new(peripherals.WIFI, Default::default()).unwrap();
+    if let Err(error) = wifi.set_power_saving(PowerSaveMode::None) {
+        uart_println(format_args!(
+            "wifi: set_power_saving(None) failed: {:?}",
+            error
+        ));
+    }
     uart_println(format_args!(
         "heap: free={} bytes (wifi radio)",
         esp_alloc::HEAP.free()
@@ -2181,7 +2491,7 @@ async fn main(spawner: Spawner) -> ! {
     let wifi_wait_start = Instant::now();
     let mut blue_on = true;
     while WIFI_STATUS.load(Ordering::Relaxed) == 0
-        && wifi_wait_start.elapsed() < EmbassyDuration::from_secs(15)
+        && wifi_wait_start.elapsed() < EmbassyDuration::from_secs(25)
     {
         led_set(
             &mut led48,
@@ -2200,6 +2510,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(web::web_server_task(stack).expect("web worker 1 spawn"));
     spawner.spawn(web::web_server_task(stack).expect("web worker 2 spawn"));
     spawner.spawn(web::web_server_task(stack).expect("web worker 3 spawn"));
+    spawner.spawn(narodmon_task(stack).expect("narodmon task spawn"));
     uart_println(format_args!(
         "sensor: task started after first wifi attempt; web workers=3"
     ));

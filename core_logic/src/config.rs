@@ -158,6 +158,13 @@ pub struct StationConfig {
     /// Активные экраны и их порядок для переключения
     #[serde(default = "default_enabled_screens")]
     pub enabled_screens: Vec<ScreenId>,
+
+    #[serde(default)]
+    pub narodmon_enabled: bool,
+    #[serde(default = "default_narodmon_device_name")]
+    pub narodmon_device_name: String,
+    #[serde(default = "default_narodmon_interval_sec")]
+    pub narodmon_interval_sec: u16,
 }
 
 fn default_true() -> bool {
@@ -202,6 +209,14 @@ fn default_speaker_gain_cap() -> u8 {
 
 fn default_animation_speed() -> u8 {
     60
+}
+
+fn default_narodmon_device_name() -> String {
+    "MeteoS3".into()
+}
+
+fn default_narodmon_interval_sec() -> u16 {
+    305
 }
 
 fn default_enabled_screens() -> Vec<ScreenId> {
@@ -256,6 +271,9 @@ impl Default for StationConfig {
             animation_mode: AnimationMode::default(),
             animation_speed_pct: 60,
             enabled_screens: default_enabled_screens(),
+            narodmon_enabled: false,
+            narodmon_device_name: default_narodmon_device_name(),
+            narodmon_interval_sec: default_narodmon_interval_sec(),
         }
     }
 }
@@ -302,7 +320,7 @@ impl StationConfig {
         if !(-10.0..=10.0).contains(&self.indoor_temp_offset_c) {
             return Err(ConfigError::InvalidOffset);
         }
-        if !(-25.0..=25.0).contains(&self.indoor_humidity_offset_pct) {
+        if !(-40.0..=40.0).contains(&self.indoor_humidity_offset_pct) {
             return Err(ConfigError::InvalidOffset);
         }
         if !(-50.0..=50.0).contains(&self.pressure_offset_hpa) {
@@ -445,6 +463,22 @@ mod tests {
     #[test]
     fn default_config_is_valid() {
         assert_eq!(StationConfig::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn humidity_offset_accepts_calibration_range() {
+        for value in [-40.0, 40.0] {
+            let config = StationConfig {
+                indoor_humidity_offset_pct: value,
+                ..Default::default()
+            };
+            assert_eq!(config.validate(), Ok(()));
+        }
+        let config = StationConfig {
+            indoor_humidity_offset_pct: 40.1,
+            ..Default::default()
+        };
+        assert_eq!(config.validate(), Err(ConfigError::InvalidOffset));
     }
 
     #[test]
