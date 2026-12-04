@@ -31,7 +31,7 @@ const HTML_PAGE_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/config_pag
 #[embassy_executor::task(pool_size = 3)]
 pub async fn web_server_task(stack: Stack<'static>) -> ! {
     let mut rx_buf = vec![0u8; 1024];
-    let mut tx_buf = vec![0u8; 8192];
+    let mut tx_buf = vec![0u8; 4096];
     let mut req_buf = vec![0u8; 3584];
     loop {
         if !stack.is_config_up() {

@@ -31,6 +31,7 @@ pub mod report;
 pub mod screen;
 pub mod speech;
 pub mod ui_model;
+pub mod voice;
 
 pub const FORECAST_DAYS: usize = 7;
 pub const HOLIDAY_FIRST_YEAR: i32 = 2026;

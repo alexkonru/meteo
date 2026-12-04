@@ -1225,10 +1225,12 @@ pub struct SettingsScreenView {
 impl SettingsScreenView {
     pub fn from_input(config: &StationConfig, ip_or_host: &str, port: u16) -> Self {
         let voice_name = match config.voice_profile {
-            crate::config::VoiceProfile::Eugene => "Голос 1",
-            crate::config::VoiceProfile::EugeneWarm => "Голос 2",
-            crate::config::VoiceProfile::Kseniya => "Голос 3",
-            crate::config::VoiceProfile::XeniaSoft => "Голос 4",
+            crate::config::VoiceProfile::Eugene | crate::config::VoiceProfile::EugeneWarm => {
+                "Евгений"
+            }
+            crate::config::VoiceProfile::Kseniya | crate::config::VoiceProfile::XeniaSoft => {
+                "Ксения"
+            }
         };
 
         let pressure_unit_text = match config.pressure_unit {
@@ -2170,7 +2172,7 @@ mod tests {
         assert_eq!(view.location_name, "Пермь");
         assert!(view.coordinates_text.contains("58.0105"));
         assert_eq!(view.altitude_m, 120.0);
-        assert_eq!(view.voice_name, "Голос 1");
+        assert_eq!(view.voice_name, "Евгений");
         assert_eq!(view.pressure_unit_text, "Па");
         assert_eq!(view.wind_unit_text, "м/с");
         assert_eq!(view.volume_pct, 80);

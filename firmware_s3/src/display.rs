@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 pub const WIDTH: u16 = 480;
 pub const HEIGHT: u16 = 320;
 const TRANSFER_BYTES: usize = 8 * 1024;
-const SPI_DISP_MHZ: u32 = 40;
+const SPI_DISP_MHZ: u32 = 16;
 const HOURLY_SLOTS: usize = 8;
 const DAILY_SLOTS: usize = 7;
 pub const GRAPH_POINTS: usize = 48;
@@ -377,7 +377,7 @@ pub struct UiData<'a> {
     pub indoor_temp_history: &'a [GraphPoint],
     pub wifi_ip: Option<[u8; 4]>,
     pub forecast_loaded: bool,
-    pub forecast: ForecastView,
+    pub forecast: &'a ForecastView,
     pub active_photo_slot: Option<u8>,
     pub photo_revision: u32,
 }
@@ -589,7 +589,7 @@ fn animation_regions(screen: Screen) -> Option<(Rect, &'static [Rect])> {
 }
 
 impl RenderCache {
-    fn from(ui: &UiState, data: &UiData<'_>) -> Self {
+    fn from(ui: &UiState, data: &UiData<'_>) -> Box<Self> {
         let wind_kmh = data.forecast.outdoor_wind_ms.map(|value| value * 3.6);
         let outdoor_feels = data.outdoor_c.map(|temp| {
             resolve_outdoor_apparent_c(
@@ -618,7 +618,7 @@ impl RenderCache {
             .indoor_c
             .zip(data.indoor_humidity_pct)
             .map(|(temp, humidity)| compute_dew_point_c(temp, humidity));
-        Self {
+        Box::new(Self {
             fields: Fields {
                 outdoor_temp: fmt_temp_pref(data.outdoor_c, detailed),
                 outdoor_feels: format!("Ощущается как {}", fmt_temp_pref(outdoor_feels, detailed)),
@@ -641,7 +641,7 @@ impl RenderCache {
                 date,
                 time,
             },
-            forecast: data.forecast,
+            forecast: *data.forecast,
             wifi_status: data.wifi_status,
             wifi_ip: data.wifi_ip,
             sync_pending: data.wifi_status <= 1
@@ -653,7 +653,7 @@ impl RenderCache {
             indoor_temp_history_sig: history_signature(data.indoor_temp_history),
             active_photo_slot: data.active_photo_slot,
             photo_revision: data.photo_revision,
-        }
+        })
     }
 }
 
@@ -705,7 +705,7 @@ pub struct Display {
     _rst: Output<'static>,
     backlight: Backlight,
     transfer: Box<[u8; TRANSFER_BYTES]>,
-    cache: Option<RenderCache>,
+    cache: Option<Box<RenderCache>>,
     current_screen: Option<Screen>,
     particles: [Particle; ANIM_PARTICLES],
     anim_effect: AnimEffect,
@@ -832,6 +832,13 @@ impl Display {
         self.cs.set_low();
         let _ = self.spi.write(data);
         self.cs.set_high();
+    }
+
+    fn ensure_panel_state(&mut self) {
+        self.write_cmd_data(0x36, &[0x28]);
+        self.write_cmd_data(0x3A, &[0x55]);
+        self.write_cmd(0x20);
+        self.write_cmd(0x29);
     }
 
     fn set_window(&mut self, x: u16, y: u16, w: u16, h: u16) -> bool {
@@ -1315,6 +1322,7 @@ impl Display {
     }
 
     fn prepare_screen(&mut self, screen: Screen) {
+        self.ensure_panel_state();
         match screen {
             Screen::Insights | Screen::Slideshow | Screen::Settings => {
                 self.clear_viewport();
@@ -2359,7 +2367,7 @@ impl Display {
     }
 
     fn draw_outdoor_screen(&mut self, fields: &Fields, data: &UiData<'_>) {
-        let forecast = &data.forecast;
+        let forecast = data.forecast;
         self.render_text_fit(
             CONTENT_X,
             CONTENT_Y,
@@ -2484,10 +2492,7 @@ impl Display {
             (
                 "Снежный покров",
                 format!("{:.0} см", forecast.outdoor_snow_depth_cm.unwrap_or(0.0)),
-                forecast
-                    .outdoor_visibility_km
-                    .map(|value| format!("видимость {:.0} км", value))
-                    .unwrap_or_else(|| "свежий покров".into()),
+                String::new(),
             )
         } else {
             (
@@ -2501,10 +2506,18 @@ impl Display {
         };
 
         let (visibility_value, visibility_sub) = match forecast.outdoor_visibility_km {
-            Some(value) if value >= 10.0 => (format!("{value:.0} км"), "хорошая"),
-            Some(value) if value >= 5.0 => (format!("{value:.0} км"), "умеренная"),
-            Some(value) => (format!("{value:.0} км"), "туман"),
-            None => ("н/д".into(), "нет данных"),
+            Some(value) if value.is_finite() && value > 0.0 => {
+                if value < 1.0 {
+                    (format!("{:.0} м", value * 1000.0), "очень низкая")
+                } else if value < 5.0 {
+                    (format!("{value:.1} км"), "низкая")
+                } else if value < 10.0 {
+                    (format!("{value:.0} км"), "умеренная")
+                } else {
+                    (format!("{value:.0} км"), "хорошая")
+                }
+            }
+            _ => ("н/д".into(), "нет данных"),
         };
         let (aqi_value, aqi_color, aqi_sub) = match forecast.outdoor_aqi_eu {
             Some(value) if value <= 25 => (format!("{value}"), COL_GREEN, "хороший"),
@@ -2534,7 +2547,7 @@ impl Display {
             72,
             "Влажность",
             &fields.outdoor_humidity,
-            &fields.outdoor_precip,
+            "",
             COL_TEXT,
             COL_SUBTEXT,
         );
@@ -3531,8 +3544,8 @@ impl Display {
             Screen::MainHybrid => self.draw_main(fields),
             Screen::MainOutdoor => self.draw_outdoor_screen(fields, data),
             Screen::MainIndoor => self.draw_indoor_screen(fields, data),
-            Screen::Hourly => self.draw_hourly_screen(&data.forecast, data.config),
-            Screen::Weekly => self.draw_weekly_screen(&data.forecast, data.config),
+            Screen::Hourly => self.draw_hourly_screen(data.forecast, data.config),
+            Screen::Weekly => self.draw_weekly_screen(data.forecast, data.config),
             Screen::GraphPressure => {
                 let current = fmt_pressure_pref(data.pressure_hpa, data.config.pressure_unit);
                 self.draw_graph(
@@ -3590,13 +3603,12 @@ impl Display {
 
     pub async fn render(&mut self, ui: &UiState, data: &UiData<'_>) {
         let cache = RenderCache::from(ui, data);
-        let previous_summary = self.cache.as_ref().map(|previous| previous.summary_on);
-        let revision_changed = self
-            .cache
+        let previous = self.cache.take();
+        let previous_summary = previous.as_ref().map(|previous| previous.summary_on);
+        let revision_changed = previous
             .as_ref()
             .is_some_and(|previous| previous.config_revision != cache.config_revision);
-        let full =
-            self.current_screen != Some(ui.screen) || self.cache.is_none() || revision_changed;
+        let full = self.current_screen != Some(ui.screen) || previous.is_none() || revision_changed;
         let mut content_redrawn = full;
         if full {
             self.prepare_screen(ui.screen);
@@ -3610,7 +3622,7 @@ impl Display {
             );
             self.draw_screen_static(ui.screen, &cache.fields, data);
         } else {
-            let previous = self.cache.clone().unwrap();
+            let previous = previous.as_ref().unwrap();
             if previous.wifi_status != cache.wifi_status
                 || previous.sync_pending != cache.sync_pending
                 || previous.fields.date != cache.fields.date
@@ -4185,10 +4197,8 @@ fn fmt_wind_pref(value: Option<f32>, unit: WindSpeedUnit) -> String {
 
 fn voice_label(profile: VoiceProfile) -> &'static str {
     match profile {
-        VoiceProfile::Eugene => "Голос 1",
-        VoiceProfile::EugeneWarm => "Голос 2",
-        VoiceProfile::Kseniya => "Голос 3",
-        VoiceProfile::XeniaSoft => "Голос 4",
+        VoiceProfile::Eugene | VoiceProfile::EugeneWarm => "Евгений",
+        VoiceProfile::Kseniya | VoiceProfile::XeniaSoft => "Ксения",
     }
 }
 

@@ -26,6 +26,7 @@ use embassy_time::{Duration as EmbassyDuration, Instant, Timer};
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{DriveMode, DriveStrength, Flex, InputConfig, Level, OutputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, Error as I2cError, I2c};
+use esp_hal::i2s::master::{Channels, Config as I2sConfig, DataFormat, I2s};
 use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::rmt::{Channel, PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator};
 use esp_hal::time::Rate;
@@ -40,6 +41,7 @@ use esp_radio::wifi::{
 use esp_sync::RawMutex as EspRawMutex;
 use static_cell::StaticCell;
 
+mod audio;
 mod display;
 mod font_data;
 mod storage;
@@ -48,7 +50,8 @@ mod web;
 
 use core_logic::config::{ConfigError, StationConfig, WifiCredential};
 use core_logic::open_meteo::{parse_european_aqi, parse_forecast};
-use core_logic::report::{pressure_to_msl_hpa, PressureUnit};
+use core_logic::report::{pressure_to_msl_hpa, resolve_outdoor_apparent_c, PressureUnit};
+use core_logic::voice::{build_weather_summary, WeatherSpeechInput};
 use core_logic::ForecastSnapshot;
 use display::{
     screen_title, DailyView, Display, ForecastView, GraphPoint, HourlyView, TouchAction, UiData,
@@ -133,7 +136,7 @@ const AHT20_ADDR: u8 = 0x38;
 const BMP280_ADDR: u8 = 0x77;
 const UDP_PORT: u16 = 4210;
 /// esp-radio uses 0.25 dBm units: 78 × 0.25 = 19.5 dBm.
-const WIFI_MAX_TX_POWER: i8 = 78;
+const WIFI_MAX_TX_POWER: i8 = 68;
 
 include!(concat!(env!("OUT_DIR"), "/wifi_networks.rs"));
 
@@ -375,6 +378,59 @@ fn effective_outdoor_c(
         raw
     } else {
         forecast.outdoor_current_temp_c
+    }
+}
+
+fn pressure_trend_code(points: &[GraphPoint]) -> i8 {
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return 0;
+    };
+    let delta = last.value - first.value;
+    if delta > 0.5 {
+        1
+    } else if delta < -0.5 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn local_date_tuple(config: &StationConfig, unix: Option<u64>) -> Option<(i32, u8, u8)> {
+    let date = local_date(unix? as i64, config.utc_offset_seconds)?;
+    Some((date.year(), date.month() as u8, date.day() as u8))
+}
+
+fn build_summary_input(
+    config: &StationConfig,
+    forecast: &ForecastView,
+    pressure_history: &[GraphPoint],
+) -> WeatherSpeechInput {
+    let outdoor = LAST_OUTDOOR_TEMP.lock(|cell| cell.get());
+    let outdoor_c = effective_outdoor_c(config, outdoor, forecast);
+    let pressure_hpa = LAST_PRESSURE_HPA.lock(|cell| cell.get());
+    let outdoor_feels_c = outdoor_c.map(|temperature| {
+        resolve_outdoor_apparent_c(
+            temperature,
+            forecast.outdoor_current_temp_c,
+            forecast.outdoor_apparent_c,
+            forecast.outdoor_wind_ms.map(|value| value * 3.6),
+            forecast.outdoor_humidity_pct,
+            pressure_hpa,
+        )
+    });
+    WeatherSpeechInput {
+        outdoor_c,
+        outdoor_feels_c,
+        weather_code: forecast.outdoor_weather_code,
+        wind_ms: forecast.outdoor_wind_ms,
+        indoor_c: LAST_AHT_TEMP.lock(|cell| cell.get()),
+        indoor_humidity_pct: LAST_AHT_HUMIDITY.lock(|cell| cell.get()),
+        pressure_hpa,
+        pressure_trend: pressure_trend_code(pressure_history),
+        local_date: local_date_tuple(config, now_unix()),
+        detailed_temp: config.detailed_temp,
+        wind_unit: config.wind_speed_unit,
+        pressure_unit: config.pressure_unit,
     }
 }
 
@@ -1080,7 +1136,7 @@ async fn net_task(mut runner: Runner<'static, Interface>) {
 
 #[embassy_executor::task]
 async fn wifi_task(mut wifi: WifiController<'static>, stack: Stack<'static>) -> ! {
-    const TX_LEVELS: [i8; 3] = [78, 72, 64];
+    const TX_LEVELS: [i8; 3] = [68, 64, 72];
     let mut tx_idx: usize = 0;
     let mut last_present_ssid: Option<String> = None;
 
@@ -1137,10 +1193,14 @@ async fn wifi_task(mut wifi: WifiController<'static>, stack: Stack<'static>) -> 
                         .send_to(payload.as_bytes(), (Ipv4Address::BROADCAST, UDP_PORT))
                         .await
                     {
-                        Ok(()) => uart_println(format_args!(
-                            "wifi: udp broadcast sent ({} bytes)",
-                            payload.len()
-                        )),
+                        Ok(()) => {
+                            if !audio::is_playing() {
+                                uart_println(format_args!(
+                                    "wifi: udp broadcast sent ({} bytes)",
+                                    payload.len()
+                                ));
+                            }
+                        }
                         Err(error) => uart_println(format_args!("wifi: udp error: {:?}", error)),
                     }
                 }
@@ -1326,12 +1386,16 @@ async fn time_weather_task(stack: Stack<'static>) -> ! {
                         config.outdoor_sensor_installed,
                     );
                     drop(snapshot);
-                    match fetch_european_aqi(stack, &config).await {
+                    let previous_aqi = FORECAST_VIEW
+                        .lock(|cell| cell.get())
+                        .and_then(|view| view.outdoor_aqi_eu);
+                    match fetch_european_aqi_with_retry(stack, &config).await {
                         Ok(aqi) => {
                             view.outdoor_aqi_eu = Some(aqi);
                             uart_println(format_args!("weather: AQI european={aqi}"));
                         }
                         Err(error) => {
+                            view.outdoor_aqi_eu = previous_aqi;
                             uart_println(format_args!("weather: AQI unavailable error={:?}", error))
                         }
                     }
@@ -1714,30 +1778,38 @@ fn response_complete(response: &[u8]) -> bool {
     }
 }
 
-fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < body.len() {
+fn decode_chunked_in_place(buf: &mut Vec<u8>, body_start: usize) -> bool {
+    let mut pos = body_start;
+    let mut out_pos = 0usize;
+    while pos < buf.len() {
         let mut line_end = pos;
-        while line_end < body.len() && body[line_end] != b'\r' {
+        while line_end < buf.len() && buf[line_end] != b'\r' {
             line_end += 1;
         }
-        if line_end == body.len() {
-            return None;
+        if line_end == buf.len() {
+            return false;
         }
-        let size_str = core::str::from_utf8(&body[pos..line_end]).ok()?;
-        let size = usize::from_str_radix(size_str.trim(), 16).ok()?;
+        let size_str = match core::str::from_utf8(&buf[pos..line_end]) {
+            Ok(size_str) => size_str,
+            Err(_) => return false,
+        };
+        let size = match usize::from_str_radix(size_str.trim(), 16) {
+            Ok(size) => size,
+            Err(_) => return false,
+        };
         pos = line_end + 2;
         if size == 0 {
             break;
         }
-        if pos + size > body.len() {
-            return None;
+        if size > buf.len().saturating_sub(pos) {
+            return false;
         }
-        out.extend_from_slice(&body[pos..pos + size]);
+        buf.copy_within(pos..pos + size, out_pos);
+        out_pos += size;
         pos += size + 2;
     }
-    Some(out)
+    buf.truncate(out_pos);
+    true
 }
 
 async fn fetch_http_body(
@@ -1753,39 +1825,42 @@ async fn fetch_http_body(
         .map_err(|_| "dns query failed")?;
     let ip = *addresses.first().ok_or("no dns address")?;
 
-    let mut rx_buf = vec![0u8; 4096];
-    let mut tx_buf = vec![0u8; 1024];
-    let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-    socket.set_timeout(Some(EmbassyDuration::from_secs(timeout_secs)));
-    socket
-        .connect(IpEndpoint::new(ip, 80))
-        .await
-        .map_err(|_| "tcp connect failed")?;
+    let mut response = {
+        let mut rx_buf = vec![0u8; 4096];
+        let mut tx_buf = vec![0u8; 1024];
+        let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        socket.set_timeout(Some(EmbassyDuration::from_secs(timeout_secs)));
+        socket
+            .connect(IpEndpoint::new(ip, 80))
+            .await
+            .map_err(|_| "tcp connect failed")?;
 
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    tcp_write_all(&mut socket, request.as_bytes()).await?;
-    socket.flush().await.map_err(|_| "tcp flush failed")?;
-    Timer::after(EmbassyDuration::from_millis(10)).await;
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        tcp_write_all(&mut socket, request.as_bytes()).await?;
+        socket.flush().await.map_err(|_| "tcp flush failed")?;
+        Timer::after(EmbassyDuration::from_millis(10)).await;
 
-    let mut response = Vec::with_capacity(initial_capacity);
-    let mut chunk = [0u8; 1024];
-    let _ = with_timeout(EmbassyDuration::from_secs(timeout_secs), async {
-        loop {
-            match socket.read(&mut chunk).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    response.extend_from_slice(&chunk[..n]);
-                    if response.len() > 48 * 1024 || response_complete(&response) {
-                        break;
+        let mut response = Vec::with_capacity(initial_capacity);
+        let mut chunk = [0u8; 1024];
+        let _ = with_timeout(EmbassyDuration::from_secs(timeout_secs), async {
+            loop {
+                match socket.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        response.extend_from_slice(&chunk[..n]);
+                        if response.len() > 48 * 1024 || response_complete(&response) {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
-        }
-    })
-    .await;
-    socket.abort();
-    drop(socket);
+        })
+        .await;
+        socket.abort();
+        drop(socket);
+        response
+    };
 
     let body_start = response
         .windows(4)
@@ -1802,12 +1877,18 @@ async fn fetch_http_body(
             uart_println(format_args!("time: synced from HTTP Date unix={unix}"));
         }
     }
-    let body = &response[body_start + 4..];
     if is_chunked(&response[..body_start]) {
-        decode_chunked(body).ok_or("chunk decode failed")
+        if !decode_chunked_in_place(&mut response, body_start + 4) {
+            return Err("chunk decode failed");
+        }
     } else {
-        Ok(body.to_vec())
+        let body_start = body_start + 4;
+        let body_len = response.len() - body_start;
+        response.copy_within(body_start.., 0);
+        response.truncate(body_len);
     }
+    response.shrink_to_fit();
+    Ok(response)
 }
 
 async fn fetch_forecast(
@@ -1829,6 +1910,28 @@ async fn fetch_forecast(
     let fetched_at = DateTime::<Utc>::from_timestamp(now_unix().unwrap_or(unix_seconds) as i64, 0)
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
     parse_forecast(&body, fetched_at, "Open-Meteo").map_err(|_| "forecast parse failed")
+}
+
+async fn fetch_european_aqi_with_retry(
+    stack: Stack<'static>,
+    config: &StationConfig,
+) -> Result<u16, &'static str> {
+    let mut last_error = "AQI unavailable";
+    for attempt in 1..=3u8 {
+        match fetch_european_aqi(stack, config).await {
+            Ok(aqi) => return Ok(aqi),
+            Err(error) => {
+                last_error = error;
+                uart_println(format_args!(
+                    "weather: AQI attempt={attempt} error={error:?}"
+                ));
+                if attempt < 3 {
+                    Timer::after(EmbassyDuration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
 }
 
 async fn fetch_european_aqi(
@@ -2111,8 +2214,8 @@ fn downsample_history(points: &[GraphPoint], max_points: usize) -> Vec<GraphPoin
 async fn main(spawner: Spawner) -> ! {
     esp_bootloader_esp_idf::esp_app_desc!();
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 128 * 1024);
-    let peripherals = init(HalConfig::default().with_cpu_clock(CpuClock::max()));
+    esp_alloc::heap_allocator!(size: 144 * 1024);
+    let peripherals = init(HalConfig::default().with_cpu_clock(CpuClock::_160MHz));
     let mut delay = Delay::new();
 
     let _uart = Uart::new(
@@ -2244,10 +2347,10 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.GPIO16,
         peripherals.GPIO17,
     );
-    let (irq_low, z1, raw_x, raw_y) = touch.probe();
+    let (irq_low, z1, z2, raw_x, raw_y) = touch.probe();
     uart_println(format_args!(
-        "touch: probe irq_low={} z1={} raw=({}, {})",
-        irq_low, z1, raw_x, raw_y
+        "touch: probe irq_low={} raw=({}, {}) z1={} z2={}",
+        irq_low, raw_x, raw_y, z1, z2
     ));
     let mut ui = UiState::default();
     ui.set_enabled_screens(&config.enabled_screens);
@@ -2263,6 +2366,31 @@ async fn main(spawner: Spawner) -> ! {
         touch_cal.invert_y
     ));
     uart_println(format_args!("display: ST7796S + XPT2046 ready"));
+
+    let (_, tx_descriptors) =
+        esp_hal::dma_circular_descriptors_chunk_size!(0, audio::DMA_TX_BYTES, 2048);
+    let i2s = I2s::new(
+        peripherals.I2S0,
+        peripherals.DMA_CH0,
+        I2sConfig::new_tdm_philips()
+            .with_sample_rate(Rate::from_hz(audio::SAMPLE_RATE_HZ))
+            .with_data_format(DataFormat::Data16Channel16)
+            .with_channels(Channels::STEREO),
+    )
+    .expect("i2s init");
+    let i2s = i2s.into_async();
+    let i2s_tx = i2s
+        .i2s_tx
+        .with_bclk(peripherals.GPIO41)
+        .with_ws(peripherals.GPIO40)
+        .with_dout(peripherals.GPIO42)
+        .build(tx_descriptors);
+    spawner.spawn(audio::audio_task(i2s_tx).expect("audio task spawn"));
+    uart_println(format_args!(
+        "audio: I2S0 ready ws=40 bclk=41 dout=42 dma={} chunk={}",
+        audio::DMA_TX_BYTES,
+        audio::CHUNK_BYTES
+    ));
 
     let mut sda = Flex::new(peripherals.GPIO4);
     let mut scl = Flex::new(peripherals.GPIO5);
@@ -2425,7 +2553,7 @@ async fn main(spawner: Spawner) -> ! {
                 indoor_temp_history: &cached_indoor_history,
                 wifi_ip: None,
                 forecast_loaded,
-                forecast,
+                forecast: &forecast,
                 active_photo_slot: None,
                 photo_revision: 0,
             },
@@ -2462,11 +2590,12 @@ async fn main(spawner: Spawner) -> ! {
 
     uart_println(format_args!("wifi: init radio"));
     let mut wifi = WifiController::new(peripherals.WIFI, Default::default()).unwrap();
-    if let Err(error) = wifi.set_power_saving(PowerSaveMode::None) {
-        uart_println(format_args!(
+    match wifi.set_power_saving(PowerSaveMode::None) {
+        Ok(()) => uart_println(format_args!("wifi: power_saving=off")),
+        Err(error) => uart_println(format_args!(
             "wifi: set_power_saving(None) failed: {:?}",
             error
-        ));
+        )),
     }
     uart_println(format_args!(
         "heap: free={} bytes (wifi radio)",
@@ -2558,6 +2687,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut pressure_history: Vec<GraphPoint> = cached_pressure_history;
     let mut indoor_temp_history: Vec<GraphPoint> = cached_indoor_history;
     let mut summary_until: Option<Instant> = None;
+    let mut summary_audio_base_seq = audio::done_seq();
     let mut pending_switch: Option<(&'static str, &'static str)> = None;
 
     loop {
@@ -2572,8 +2702,8 @@ async fn main(spawner: Spawner) -> ! {
             match event {
                 TouchEvent::Tap(point) => {
                     uart_println(format_args!(
-                        "touch: raw=({}, {}) -> px=({}, {})",
-                        point.raw_x, point.raw_y, point.x, point.y
+                        "touch: tap raw=({}, {}) px=({}, {}) z1={} z2={}",
+                        point.raw_x, point.raw_y, point.x, point.y, point.z1, point.z2
                     ));
                     let previous = ui.screen;
                     match ui.handle_touch(point.x, point.y) {
@@ -2597,9 +2727,27 @@ async fn main(spawner: Spawner) -> ! {
                                 if on { "on" } else { "off" }
                             ));
                             if on {
-                                uart_println(format_args!("voice: summary started"));
-                                summary_until = Some(now + EmbassyDuration::from_secs(8));
+                                let config = config_snapshot();
+                                let forecast =
+                                    FORECAST_VIEW.lock(|cell| cell.get()).unwrap_or_default();
+                                let speech = build_weather_summary(&build_summary_input(
+                                    &config,
+                                    &forecast,
+                                    &pressure_history,
+                                ));
+                                uart_println(format_args!(
+                                    "voice: summary started items={}",
+                                    speech.len()
+                                ));
+                                summary_audio_base_seq = audio::done_seq();
+                                if speech.is_empty() {
+                                    audio::request_test_chime();
+                                } else {
+                                    audio::request_summary(speech);
+                                }
+                                summary_until = Some(now + EmbassyDuration::from_secs(60));
                             } else {
+                                audio::request_stop();
                                 summary_until = None;
                             }
                             next_render = now;
@@ -2656,9 +2804,18 @@ async fn main(spawner: Spawner) -> ! {
         }
 
         if summary_until.is_some_and(|deadline| now >= deadline) && ui.summary_on {
+            audio::request_stop();
             ui.summary_on = false;
             summary_until = None;
             uart_println(format_args!("voice: summary timeout"));
+            next_render = now;
+        }
+
+        if ui.summary_on && !audio::is_playing() && audio::done_seq() != summary_audio_base_seq {
+            ui.summary_on = false;
+            summary_until = None;
+            summary_audio_base_seq = audio::done_seq();
+            uart_println(format_args!("voice: summary audio done"));
             next_render = now;
         }
 
@@ -2714,7 +2871,7 @@ async fn main(spawner: Spawner) -> ! {
             next_render = now;
         }
 
-        if now >= next_render {
+        if now >= next_render && !audio::is_playing() {
             next_render = now + EmbassyDuration::from_secs(1);
             let started = Instant::now();
             let debug_render = pending_switch.is_some();
@@ -2745,7 +2902,7 @@ async fn main(spawner: Spawner) -> ! {
                         indoor_temp_history: &indoor_temp_history,
                         wifi_ip: station_ip(stack),
                         forecast_loaded,
-                        forecast,
+                        forecast: &forecast,
                         active_photo_slot: photo_slots.get(active_photo_idx).copied(),
                         photo_revision: last_photo_revision,
                     },
@@ -2765,18 +2922,20 @@ async fn main(spawner: Spawner) -> ! {
 
         if now >= next_animation {
             next_animation = now + EmbassyDuration::from_millis(70);
-            let animation_forecast = FORECAST_VIEW.lock(|cell| cell.get()).unwrap_or_default();
-            let animation_outdoor = effective_outdoor_c(
-                &live_config,
-                LAST_OUTDOOR_TEMP.lock(|cell| cell.get()),
-                &animation_forecast,
-            );
-            display.step_animation(
-                ui.screen,
-                &live_config,
-                animation_forecast.outdoor_weather_code,
-                animation_outdoor,
-            );
+            if !audio::is_playing() {
+                let animation_forecast = FORECAST_VIEW.lock(|cell| cell.get()).unwrap_or_default();
+                let animation_outdoor = effective_outdoor_c(
+                    &live_config,
+                    LAST_OUTDOOR_TEMP.lock(|cell| cell.get()),
+                    &animation_forecast,
+                );
+                display.step_animation(
+                    ui.screen,
+                    &live_config,
+                    animation_forecast.outdoor_weather_code,
+                    animation_outdoor,
+                );
+            }
         }
 
         if now >= next_pressure_history {

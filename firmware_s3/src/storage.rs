@@ -29,6 +29,9 @@ const FORECAST_SECTORS: u16 = 32;
 const HISTORY_START: u32 = 0x00FE_0000;
 const HISTORY_SECTORS: u16 = 32;
 
+pub const VOICE_PACK_START: u32 = 0x00B5_0000;
+pub const VOICE_PACK_MAX_BYTES: usize = 0x0046_0000;
+
 #[derive(Debug, Clone, Copy)]
 struct Slot {
     start: u32,
@@ -368,6 +371,20 @@ impl CachedView {
 pub fn cache_has_same_location(cache: &CachedForecast, config: &StationConfig) -> bool {
     (cache.latitude - config.latitude).abs() < 1e-6
         && (cache.longitude - config.longitude).abs() < 1e-6
+}
+
+pub fn read_voice_bytes(byte_offset: u32, out: &mut [u8]) -> Result<(), StorageError> {
+    if (byte_offset as u64 + out.len() as u64) > VOICE_PACK_MAX_BYTES as u64 {
+        return Err(StorageError::TooLarge);
+    }
+    let offset = VOICE_PACK_START + byte_offset;
+    with_storage(|storage| {
+        storage
+            .flash
+            .read(offset, out)
+            .map_err(|_| StorageError::Io)
+    })
+    .unwrap_or(Err(StorageError::Unavailable))
 }
 
 pub const PHOTO_WIDTH: u16 = 480;
