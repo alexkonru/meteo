@@ -16,9 +16,6 @@ target/
 cache/
 !cache/.gitkeep
 
-# Сгенерированные WAV-файлы (~196 МБ, воспроизводятся скриптом audio/main.py)
-# Календарь праздников (holidays_calendar.json, holidays_map.json) остаётся в Git
-sdcard_voices/
 audio/cache_16k/
 
 # Python и артефакты обучения KWS-моделей (tools/)
@@ -40,9 +37,3 @@ tools/checkpoints/
 *.bak
 *.swp
 *~
-
-# IDE и ОС
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
