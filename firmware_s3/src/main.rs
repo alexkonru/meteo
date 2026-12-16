@@ -49,6 +49,7 @@ mod touch;
 mod web;
 
 use core_logic::config::{ConfigError, StationConfig, WifiCredential};
+use core_logic::noaa_swpc::parse_planetary_k_index;
 use core_logic::open_meteo::{parse_european_aqi, parse_forecast};
 use core_logic::report::{pressure_to_msl_hpa, resolve_outdoor_apparent_c, PressureUnit};
 use core_logic::voice::{build_weather_summary, WeatherSpeechInput};
@@ -57,6 +58,8 @@ use display::{
     screen_title, DailyView, Display, ForecastView, GraphPoint, HourlyView, TouchAction, UiData,
     UiState, GRAPH_POINTS,
 };
+use embedded_tls::{Aes128GcmSha256, TlsConfig, TlsConnection, TlsContext, UnsecureProvider};
+use rand_core::{CryptoRng, RngCore};
 use touch::{Touch, TouchEvent};
 
 #[panic_handler]
@@ -1386,9 +1389,10 @@ async fn time_weather_task(stack: Stack<'static>) -> ! {
                         config.outdoor_sensor_installed,
                     );
                     drop(snapshot);
-                    let previous_aqi = FORECAST_VIEW
+                    let (previous_aqi, previous_kp) = FORECAST_VIEW
                         .lock(|cell| cell.get())
-                        .and_then(|view| view.outdoor_aqi_eu);
+                        .map(|view| (view.outdoor_aqi_eu, view.outdoor_kp_index))
+                        .unwrap_or((None, None));
                     match fetch_european_aqi_with_retry(stack, &config).await {
                         Ok(aqi) => {
                             view.outdoor_aqi_eu = Some(aqi);
@@ -1397,6 +1401,16 @@ async fn time_weather_task(stack: Stack<'static>) -> ! {
                         Err(error) => {
                             view.outdoor_aqi_eu = previous_aqi;
                             uart_println(format_args!("weather: AQI unavailable error={:?}", error))
+                        }
+                    }
+                    match fetch_noaa_kp_with_retry(stack).await {
+                        Ok(kp) => {
+                            view.outdoor_kp_index = Some(kp);
+                            uart_println(format_args!("weather: Kp index={kp:.2}"));
+                        }
+                        Err(error) => {
+                            view.outdoor_kp_index = previous_kp;
+                            uart_println(format_args!("weather: Kp unavailable error={:?}", error))
                         }
                     }
                     let pressure_points =
@@ -1420,12 +1434,13 @@ async fn time_weather_task(stack: Stack<'static>) -> ! {
                     }
                     FORECAST_VIEW.lock(|cell| cell.set(Some(view)));
                     uart_println(format_args!(
-                        "weather: forecast updated hours={} days={} aqi={} attempt={}",
+                        "weather: forecast updated hours={} days={} aqi={} kp={:?} attempt={}",
                         view.hourly_len,
                         view.daily_len,
                         view.outdoor_aqi_eu
                             .map(|value| value as u32)
                             .unwrap_or(u32::MAX),
+                        view.outdoor_kp_index,
                         attempt
                     ));
                     fetched = true;
@@ -1443,7 +1458,7 @@ async fn time_weather_task(stack: Stack<'static>) -> ! {
         }
 
         let delay_secs = if now_unix().is_some() && fetched {
-            10_800
+            3_600
         } else {
             30
         };
@@ -1812,56 +1827,7 @@ fn decode_chunked_in_place(buf: &mut Vec<u8>, body_start: usize) -> bool {
     true
 }
 
-async fn fetch_http_body(
-    stack: Stack<'static>,
-    host: &str,
-    path: &str,
-    timeout_secs: u64,
-    initial_capacity: usize,
-) -> Result<Vec<u8>, &'static str> {
-    let addresses = stack
-        .dns_query(host, DnsQueryType::A)
-        .await
-        .map_err(|_| "dns query failed")?;
-    let ip = *addresses.first().ok_or("no dns address")?;
-
-    let mut response = {
-        let mut rx_buf = vec![0u8; 4096];
-        let mut tx_buf = vec![0u8; 1024];
-        let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        socket.set_timeout(Some(EmbassyDuration::from_secs(timeout_secs)));
-        socket
-            .connect(IpEndpoint::new(ip, 80))
-            .await
-            .map_err(|_| "tcp connect failed")?;
-
-        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-        tcp_write_all(&mut socket, request.as_bytes()).await?;
-        socket.flush().await.map_err(|_| "tcp flush failed")?;
-        Timer::after(EmbassyDuration::from_millis(10)).await;
-
-        let mut response = Vec::with_capacity(initial_capacity);
-        let mut chunk = [0u8; 1024];
-        let _ = with_timeout(EmbassyDuration::from_secs(timeout_secs), async {
-            loop {
-                match socket.read(&mut chunk).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        response.extend_from_slice(&chunk[..n]);
-                        if response.len() > 48 * 1024 || response_complete(&response) {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-        .await;
-        socket.abort();
-        drop(socket);
-        response
-    };
-
+fn finalize_http_response(mut response: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     let body_start = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -1891,6 +1857,220 @@ async fn fetch_http_body(
     Ok(response)
 }
 
+async fn fetch_http_body(
+    stack: Stack<'static>,
+    host: &str,
+    path: &str,
+    timeout_secs: u64,
+    initial_capacity: usize,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let addresses = stack
+        .dns_query(host, DnsQueryType::A)
+        .await
+        .map_err(|_| "dns query failed")?;
+    let ip = *addresses.first().ok_or("no dns address")?;
+
+    let response = {
+        let mut rx_buf = vec![0u8; 4096];
+        let mut tx_buf = vec![0u8; 1024];
+        let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        socket.set_timeout(Some(EmbassyDuration::from_secs(timeout_secs)));
+        socket
+            .connect(IpEndpoint::new(ip, 80))
+            .await
+            .map_err(|_| "tcp connect failed")?;
+
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        tcp_write_all(&mut socket, request.as_bytes()).await?;
+        socket.flush().await.map_err(|_| "tcp flush failed")?;
+        Timer::after(EmbassyDuration::from_millis(10)).await;
+
+        let mut response = Vec::with_capacity(initial_capacity);
+        let mut chunk = [0u8; 1024];
+        let completed = with_timeout(EmbassyDuration::from_secs(timeout_secs), async {
+            loop {
+                match socket.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        response.extend_from_slice(&chunk[..n]);
+                        if response.len() > max_response_bytes || response_complete(&response) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+        socket.abort();
+        drop(socket);
+        if response.len() > max_response_bytes {
+            return Err("http response too large");
+        }
+        if completed.is_none() && response.is_empty() {
+            return Err("http timeout");
+        }
+        response
+    };
+
+    finalize_http_response(response)
+}
+
+struct EspRng;
+
+impl RngCore for EspRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut bytes = [0u8; 4];
+        self.fill_bytes(&mut bytes);
+        u32::from_le_bytes(bytes)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut bytes = [0u8; 8];
+        self.fill_bytes(&mut bytes);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        esp_hal::rng::Rng::new().read(dest);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl CryptoRng for EspRng {}
+
+async fn fetch_https_body(
+    stack: Stack<'static>,
+    host: &str,
+    path: &str,
+    timeout_secs: u64,
+    initial_capacity: usize,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let addresses = stack
+        .dns_query(host, DnsQueryType::A)
+        .await
+        .map_err(|_| "dns query failed")?;
+    let ip = *addresses.first().ok_or("no dns address")?;
+
+    let mut rx_buf = vec![0u8; 4096];
+    let mut tx_buf = vec![0u8; 1024];
+    let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+    socket.set_timeout(Some(EmbassyDuration::from_secs(timeout_secs)));
+    socket
+        .connect(IpEndpoint::new(ip, 443))
+        .await
+        .map_err(|_| "tcp connect failed")?;
+
+    let mut read_record = vec![0u8; 16_640];
+    let mut write_record = vec![0u8; 2048];
+    let config = TlsConfig::new()
+        .with_server_name(host)
+        .enable_rsa_signatures();
+    let mut tls = TlsConnection::new(socket, &mut read_record, &mut write_record);
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: MeteoStation/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    let mut response = Vec::with_capacity(initial_capacity);
+    let outcome = with_timeout(EmbassyDuration::from_secs(timeout_secs), async {
+        tls.open(TlsContext::new(
+            &config,
+            UnsecureProvider::new::<Aes128GcmSha256>(EspRng),
+        ))
+        .await
+        .map_err(|_| "tls handshake failed")?;
+        let mut offset = 0usize;
+        while offset < request.len() {
+            let written = tls
+                .write(&request.as_bytes()[offset..])
+                .await
+                .map_err(|_| "tls write failed")?;
+            if written == 0 {
+                return Err("tls write zero");
+            }
+            offset += written;
+        }
+        tls.flush().await.map_err(|_| "tls flush failed")?;
+        let mut chunk = [0u8; 1024];
+        loop {
+            match tls.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    response.extend_from_slice(&chunk[..n]);
+                    if response.len() > max_response_bytes || response_complete(&response) {
+                        break;
+                    }
+                }
+                Err(_) => return Err("tls read failed"),
+            }
+        }
+        Ok(())
+    })
+    .await;
+    drop(tls);
+    drop(read_record);
+    drop(write_record);
+    drop(rx_buf);
+    drop(tx_buf);
+    match outcome {
+        None => return Err("tls timeout"),
+        Some(Err(error)) => return Err(error),
+        Some(Ok(())) => {}
+    }
+    if response.len() > max_response_bytes {
+        return Err("https response too large");
+    }
+    finalize_http_response(response)
+}
+
+const NOAA_KP_HOST: &str = "services.swpc.noaa.gov";
+const NOAA_KP_PATH: &str = "/products/noaa-planetary-k-index.json";
+const NOAA_KP_MAX_RESPONSE_BYTES: usize = 8 * 1024;
+
+async fn fetch_noaa_kp_with_retry(stack: Stack<'static>) -> Result<f32, &'static str> {
+    let mut last_error = "NOAA Kp unavailable";
+    for attempt in 1..=2u8 {
+        match fetch_noaa_kp(stack).await {
+            Ok(kp) => return Ok(kp),
+            Err(error) => {
+                last_error = error;
+                uart_println(format_args!(
+                    "weather: NOAA Kp attempt={attempt} error={error:?}"
+                ));
+                if attempt < 2 {
+                    Timer::after(EmbassyDuration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+async fn fetch_noaa_kp(stack: Stack<'static>) -> Result<f32, &'static str> {
+    let body = fetch_https_body(
+        stack,
+        NOAA_KP_HOST,
+        NOAA_KP_PATH,
+        8,
+        4096,
+        NOAA_KP_MAX_RESPONSE_BYTES,
+    )
+    .await?;
+    let kp = parse_planetary_k_index(&body).ok_or("NOAA Kp parse failed")?;
+    uart_println(format_args!(
+        "weather: NOAA Kp={:.2} response_len={}",
+        kp,
+        body.len()
+    ));
+    drop(body);
+    Ok(kp)
+}
+
 async fn fetch_forecast(
     stack: Stack<'static>,
     unix_seconds: u64,
@@ -1906,10 +2086,12 @@ async fn fetch_forecast(
         precipitation_probability_max,snowfall_sum,sunrise,sunset,uv_index_max",
         config.latitude, config.longitude, config.altitude_m
     );
-    let body = fetch_http_body(stack, "api.open-meteo.com", &url, 15, 16 * 1024).await?;
+    let body = fetch_http_body(stack, "api.open-meteo.com", &url, 15, 16 * 1024, 48 * 1024).await?;
     let fetched_at = DateTime::<Utc>::from_timestamp(now_unix().unwrap_or(unix_seconds) as i64, 0)
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
-    parse_forecast(&body, fetched_at, "Open-Meteo").map_err(|_| "forecast parse failed")
+    let parsed = parse_forecast(&body, fetched_at, "Open-Meteo");
+    drop(body);
+    parsed.map_err(|_| "forecast parse failed")
 }
 
 async fn fetch_european_aqi_with_retry(
@@ -1942,8 +2124,16 @@ async fn fetch_european_aqi(
         "/v1/air-quality?latitude={:.6}&longitude={:.6}&current=european_aqi",
         config.latitude, config.longitude
     );
-    let body = fetch_http_body(stack, "air-quality-api.open-meteo.com", &path, 8, 1024).await?;
-    match parse_european_aqi(&body) {
+    let body = fetch_http_body(
+        stack,
+        "air-quality-api.open-meteo.com",
+        &path,
+        8,
+        1024,
+        8 * 1024,
+    )
+    .await?;
+    let parsed = match parse_european_aqi(&body) {
         Some(aqi) => Ok(aqi),
         None => {
             let preview = body.get(..120).unwrap_or(&body);
@@ -1954,7 +2144,9 @@ async fn fetch_european_aqi(
             ));
             Err("AQI parse failed")
         }
-    }
+    };
+    drop(body);
+    parsed
 }
 
 fn local_minutes(at: DateTime<Utc>, utc_offset_seconds: i32) -> Option<u16> {
@@ -1980,7 +2172,7 @@ fn fill_forecast_view(
     if let Some(current) = snapshot
         .hourly
         .iter()
-        .min_by_key(|hour| (hour.at.timestamp() - now_ts).unsigned_abs())
+        .find(|hour| hour.at <= now && now < hour.at + chrono::Duration::hours(1))
     {
         view.outdoor_current_temp_c = current.temperature_c;
         view.outdoor_humidity_pct = current.relative_humidity_pct;
@@ -2006,13 +2198,12 @@ fn fill_forecast_view(
         view.yesterday_temperature_c = hour.temperature_c;
     }
 
-    let precip_start = now_ts - 3_600;
     let precip_end = now_ts + 24 * 3_600;
     let mut precip_sum = 0.0f32;
     let mut precip_max_prob = None;
     for hour in snapshot.hourly.iter().filter(|hour| {
         let at = hour.at.timestamp();
-        at >= precip_start && at <= precip_end
+        at > now_ts && at <= precip_end
     }) {
         if let Some(value) = hour.precipitation_mm.filter(|value| value.is_finite()) {
             precip_sum += value;
@@ -2026,6 +2217,7 @@ fn fill_forecast_view(
     }
     view.precip_24h_sum_mm = precip_sum;
     view.precip_24h_max_prob_pct = precip_max_prob;
+    view.outdoor_kp_index = snapshot.kp_index;
 
     let mut count = 0usize;
     for hour in snapshot.hourly.iter().filter(|hour| hour.at >= now).take(8) {
@@ -2042,7 +2234,8 @@ fn fill_forecast_view(
     view.hourly_len = count as u8;
 
     let today = local_date(now_ts, utc_offset_seconds);
-    if let Some(day) = snapshot.daily.iter().find(|day| Some(day.date) == today) {
+    let today_day = snapshot.daily.iter().find(|day| Some(day.date) == today);
+    if let Some(day) = today_day {
         view.sunrise_minutes = day
             .sunrise
             .and_then(|at| local_minutes(at, utc_offset_seconds));
@@ -2050,6 +2243,20 @@ fn fill_forecast_view(
             .sunset
             .and_then(|at| local_minutes(at, utc_offset_seconds));
     }
+    let current_snowfall = snapshot
+        .hourly
+        .iter()
+        .find(|hour| hour.at <= now && now < hour.at + chrono::Duration::hours(1))
+        .and_then(|hour| hour.snowfall_cm);
+    view.outdoor_fresh_snow_cm = match (
+        today_day.and_then(|day| day.snowfall_sum_cm.filter(|v| v.is_finite())),
+        current_snowfall.filter(|v| v.is_finite()),
+    ) {
+        (Some(day), Some(hour)) => Some(day.max(hour)),
+        (Some(day), None) => Some(day),
+        (None, Some(hour)) => Some(hour),
+        (None, None) => None,
+    };
 
     count = 0;
     for day in snapshot.daily.iter().take(7) {

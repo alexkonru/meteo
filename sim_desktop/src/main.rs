@@ -11,8 +11,8 @@ use core_logic::report::{
 use core_logic::screen::ScreenId;
 use core_logic::ui_model::StationUiState;
 use core_logic::{
-    DailyForecast, ForecastFreshness, ForecastSnapshot, HolidayCalendar, HolidayEvent,
-    HourlyForecast, IndoorReading, OutdoorReading,
+    DailyForecast, ForecastFreshness, ForecastSnapshot, HolidayEvent, HourlyForecast,
+    IndoorReading, OutdoorReading,
 };
 use qrcode::render::svg as svg_render;
 use rand::seq::SliceRandom;
@@ -65,8 +65,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let now = Utc::now();
     let local_date = local_date(now, config.utc_offset_seconds);
 
-    let calendar = load_calendar(&config)?;
-    let holidays = holidays_for(&calendar, local_date);
+    let holidays = core_logic::holidays::holidays_on(local_date);
 
     let mut station_config = load_station_config(&config)?;
     if config.save_config {
@@ -112,7 +111,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut fetch_ok = false;
     if need_fetch {
         let prev_hourly = forecast.as_ref().map(|f| f.hourly.as_slice());
-        match fetch_forecast(&config, prev_hourly) {
+        let prev_kp = forecast.as_ref().and_then(|f| f.kp_index);
+        match fetch_forecast(&config, prev_hourly, prev_kp) {
             Ok(fetched) => {
                 save_forecast(&config.cache_path, &fetched)?;
                 forecast = Some(fetched);
@@ -439,6 +439,7 @@ fn rebuild_history(
 struct WeatherRequest {
     config: Config,
     prev_hourly: Vec<HourlyForecast>,
+    prev_kp: Option<f32>,
     need_forecast: bool,
 }
 
@@ -611,7 +612,7 @@ fn spawn_weather_worker(background: Arc<WeatherBackground>) {
                 if request.need_forecast
                     && connected
                     && let Ok(forecast) =
-                        fetch_forecast(&request.config, Some(&request.prev_hourly))
+                        fetch_forecast(&request.config, Some(&request.prev_hourly), request.prev_kp)
                 {
                     fetched = Some(forecast);
                 }
@@ -794,6 +795,7 @@ fn handle_request(
                             .as_ref()
                             .map(|f| f.hourly.clone())
                             .unwrap_or_default(),
+                        prev_kp: forecast_clone.as_ref().and_then(|f| f.kp_index),
                         need_forecast,
                     };
                     *st.weather
@@ -910,13 +912,13 @@ fn handle_request(
                     altitude_m: sc_for_save.altitude_m,
                     ..cfg_for_save.clone()
                 };
-                let prev_hourly = {
+                let (prev_hourly, prev_kp) = {
                     let st_ref = state.borrow();
                     st_ref
                         .forecast
                         .borrow()
                         .as_ref()
-                        .map(|f| f.hourly.clone())
+                        .map(|f| (f.hourly.clone(), f.kp_index))
                         .unwrap_or_default()
                 };
                 let st_ref = state.borrow();
@@ -927,6 +929,7 @@ fn handle_request(
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(WeatherRequest {
                     config: forecast_config,
                     prev_hourly,
+                    prev_kp,
                     need_forecast: true,
                 });
             }
@@ -1928,7 +1931,7 @@ function renderInsights(i){
       case 'Плохо': case 'Очень плохо': return 'g-bad';
       case 'Сильный': case 'Заморозки': case 'Буря': case 'Гололедица': return 'g-bad';
       case 'Прогрев': case 'Спокойное': return 'g-excellent';
-      case 'Возмущённое': case 'Норма': return 'g-ok';
+      case 'Неспокойно': case 'Возмущённое': case 'Норма': return 'g-ok';
       case 'Морозно': case 'Влажно': return 'g-good';
       default: return '';
     }
@@ -3208,20 +3211,6 @@ fn check_internet_reachable() -> bool {
     })
 }
 
-/// Быстрая проверка доступности интернета (TCP к нескольким DNS, таймаут 1.5 сек на каждый).
-fn load_calendar(config: &Config) -> Result<HolidayCalendar, Box<dyn Error>> {
-    let path = config.data_dir.join("holidays_calendar.json");
-    let file = File::open(&path)?;
-    let calendar: HolidayCalendar = serde_json::from_reader(BufReader::new(file))?;
-    calendar.validate()?;
-    println!("calendar: {} fixed dates loaded", calendar.fixed.len());
-    Ok(calendar)
-}
-
-fn holidays_for(calendar: &HolidayCalendar, date: chrono::NaiveDate) -> Vec<HolidayEvent> {
-    calendar.events_on_date(date).into_iter().cloned().collect()
-}
-
 fn load_station_config(config: &Config) -> Result<StationConfig, Box<dyn Error>> {
     if !config.config_path.exists() {
         return Ok(StationConfig::default());
@@ -3318,17 +3307,74 @@ fn load_cached_forecast(config: &Config) -> Result<Option<ForecastSnapshot>, Box
 fn fetch_forecast(
     config: &Config,
     prev_hourly: Option<&[HourlyForecast]>,
+    prev_kp: Option<f32>,
 ) -> Result<ForecastSnapshot, Box<dyn Error>> {
-    match fetch_forecast_met_no(config, prev_hourly) {
-        Ok(snapshot) => Ok(snapshot),
+    let mut snapshot = match fetch_forecast_met_no(config, prev_hourly) {
+        Ok(snapshot) => snapshot,
         Err(met_error) => {
             eprintln!("fetch_forecast met.no error: {met_error:?}; trying open-meteo");
             fetch_forecast_open_meteo(config).map_err(|open_error| {
                 format!("fetch_forecast failed: met.no: {met_error}; open-meteo: {open_error}")
-                    .into()
-            })
+            })?
+        }
+    };
+    match fetch_noaa_kp() {
+        Ok(kp) => snapshot.kp_index = Some(kp),
+        Err(error) => {
+            eprintln!("fetch_noaa_kp error: {error:?}; keeping previous Kp");
+            snapshot.kp_index = prev_kp;
         }
     }
+    Ok(snapshot)
+}
+
+const NOAA_KP_URL: &str = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json";
+const NOAA_KP_MAX_BYTES: usize = 8 * 1024;
+
+fn fetch_noaa_kp() -> Result<f32, Box<dyn Error>> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(StdDuration::from_secs(5))
+        .user_agent("MeteoStation/1.0")
+        .build()?;
+    let payload = match client.get(NOAA_KP_URL).send() {
+        Ok(response) => {
+            let response = response.error_for_status()?;
+            if response
+                .content_length()
+                .is_some_and(|len| len > NOAA_KP_MAX_BYTES as u64)
+            {
+                return Err("NOAA Kp response too large".into());
+            }
+            response.bytes()?.to_vec()
+        }
+        Err(error) => {
+            eprintln!("fetch_noaa_kp reqwest error: {error:?}; trying curl -4 fallback");
+            let output = std::process::Command::new("curl")
+                .args([
+                    "-4",
+                    "-sS",
+                    "-f",
+                    "--compressed",
+                    "--max-time",
+                    "5",
+                    "-A",
+                    "MeteoStation/1.0",
+                    NOAA_KP_URL,
+                ])
+                .output()?;
+            if output.status.success() {
+                output.stdout
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("NOAA Kp curl failed: {stderr}").into());
+            }
+        }
+    };
+    if payload.len() > NOAA_KP_MAX_BYTES {
+        return Err("NOAA Kp response too large".into());
+    }
+    core_logic::noaa_swpc::parse_planetary_k_index(&payload)
+        .ok_or_else(|| "NOAA Kp parse failed".into())
 }
 
 fn fetch_forecast_met_no(
@@ -3755,6 +3801,7 @@ fn parse_met_forecast(
         .ok_or("met.no: empty timeseries")?;
     let valid_until = hourly.last().map(|hour| hour.at).unwrap_or(valid_from) + Duration::hours(1);
     let snapshot = ForecastSnapshot {
+        kp_index: None,
         schema_version: 1,
         fetched_at: Utc::now(),
         valid_from,
@@ -3930,6 +3977,7 @@ fn build_demo_forecast(now: DateTime<Utc>, utc_offset_seconds: i32) -> ForecastS
     }
 
     ForecastSnapshot {
+        kp_index: None,
         schema_version: 1,
         fetched_at: now,
         valid_from: base - chrono::Duration::hours(24),

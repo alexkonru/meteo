@@ -156,6 +156,7 @@ pub fn parse_forecast(
     let valid_until = last_hour + Duration::seconds(SECONDS_PER_HOUR);
 
     let snapshot = ForecastSnapshot {
+        kp_index: None,
         schema_version: 1,
         fetched_at,
         valid_from,
@@ -681,6 +682,7 @@ mod tests {
             });
         }
         let snapshot = ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: fetched,
             valid_from,

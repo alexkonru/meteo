@@ -36,7 +36,7 @@ pub struct DashboardView {
     pub weather_summary_text: String,
     pub uv_index: Option<f32>,
     pub snow_depth_cm: Option<f32>,
-    pub kp_index: f32,
+    pub kp_index: Option<f32>,
     pub aqi_eu: Option<u16>,
     pub indoor_temp_c: Option<f32>,
     pub indoor_humidity_pct: Option<f32>,
@@ -172,7 +172,7 @@ impl DashboardView {
                 .and_then(|h| h.uv_index)
                 .or_else(|| today_day.and_then(|d| d.uv_index_max)),
             snow_depth_cm: current.and_then(|h| h.snow_depth_cm),
-            kp_index: 2.0,
+            kp_index: input.forecast.and_then(|f| f.kp_index),
             aqi_eu: Some(22),
             indoor_temp_c: input.indoor.map(|r| r.temperature_c),
             indoor_humidity_pct: input.indoor.map(|r| r.relative_humidity_pct),
@@ -635,345 +635,7 @@ fn indoor_temp_points_24h(
         .collect()
 }
 
-/// Карточка инсайта: заголовок, необязательная 5-балльная оценка
-/// (подсвечивается цветом) и основной текст.
-#[derive(Debug, Clone, Serialize)]
-pub struct InsightCard {
-    pub kind: InsightKind,
-    pub title: String,
-    pub grade: Option<String>,
-    pub text: String,
-}
-
-/// Род карточки: цветовая карта оценки на клиенте и особое оформление.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
-pub enum InsightKind {
-    Holiday,
-    Walk,
-    Run,
-    Bike,
-    Ski,
-    Magnet,
-    Nature,
-}
-
-/// Экран «Сезон и активность».
-#[derive(Debug, Clone, Serialize)]
-pub struct InsightsScreenView {
-    pub holidays_today: Vec<String>,
-    pub cards: Vec<InsightCard>,
-}
-
-impl InsightsScreenView {
-    pub fn from_input(input: &ReportInput<'_>, config: &StationConfig) -> Self {
-        let now = input.now;
-        let today = local_date_cached(now, config.utc_offset_seconds);
-
-        // Праздники на сегодня: пустой список значит «праздника нет».
-        let holidays_today: Vec<String> = input.holidays.iter().map(|h| h.title.clone()).collect();
-
-        let current = input.forecast.as_ref().and_then(|f| current_hour(f, now));
-        let outdoor_temp = input.outdoor.map(|r| r.temperature_c);
-        let feels = outdoor_temp.map(|t| {
-            crate::report::resolve_outdoor_apparent_c(
-                t,
-                current.and_then(|h| h.temperature_c),
-                current.and_then(|h| h.apparent_temperature_c),
-                current.and_then(|h| h.wind_speed_kmh),
-                current.and_then(|h| h.relative_humidity_pct),
-                input.indoor.map(|i| i.pressure_hpa),
-            )
-        });
-        let snow_depth = current.and_then(|h| h.snow_depth_cm).unwrap_or(0.0);
-        let wind_ms = current.and_then(|h| h.wind_speed_kmh).map(|v| v / 3.6);
-        let uv_index = current
-            .and_then(|h| h.uv_index)
-            .or_else(|| {
-                input.forecast.as_ref().and_then(|f| {
-                    f.daily
-                        .iter()
-                        .find(|d| d.date == today)
-                        .and_then(|d| d.uv_index_max)
-                })
-            })
-            .unwrap_or(0.0);
-        let soil_temp_c = current.and_then(|h| h.soil_temperature_0cm_c);
-
-        let mut cards: Vec<InsightCard> = Vec::new();
-
-        // 1. Праздник — только если сегодня есть запись в календаре.
-        if !holidays_today.is_empty() {
-            cards.push(InsightCard {
-                kind: InsightKind::Holiday,
-                title: "Праздник сегодня".to_owned(),
-                grade: None,
-                text: holidays_today.join(", "),
-            });
-        }
-
-        // Осадки на ближайшие 24 часа (для описания прогулки/бега).
-        let precip = next_24h_precip(input.forecast, now, config.utc_offset_seconds);
-
-        // 2. Прогулка.
-        let walk_grade = walk_grade_c(feels, wind_ms, precip.as_ref());
-        let walk_text = format!(
-            "{}, ветер {}",
-            fmt_signed_deg(outdoor_temp),
-            wind_phrase(wind_ms)
-        );
-        cards.push(InsightCard {
-            kind: InsightKind::Walk,
-            title: "Прогулка".to_owned(),
-            grade: Some(walk_grade.to_owned()),
-            text: walk_text,
-        });
-
-        // 3. Бег на улице.
-        let run = run_assessment(outdoor_temp, feels, snow_depth, precip.as_ref());
-        cards.push(InsightCard {
-            kind: InsightKind::Run,
-            title: "Бег на улице".to_owned(),
-            grade: Some(run.grade.to_owned()),
-            text: run.text,
-        });
-
-        // 4. Беговые лыжи — только устойчивый покров >= 15 см и мороз,
-        //    иначе велосипед — только бесснежный тёплый сезон.
-        if snow_depth >= 15.0 && outdoor_temp.unwrap_or(99.0) <= 0.0 {
-            cards.push(InsightCard {
-                kind: InsightKind::Ski,
-                title: "Беговые лыжи".to_owned(),
-                grade: Some("Отлично".to_owned()),
-                text: format!(
-                    "покров {} см, отличное скольжение",
-                    snow_depth.round() as i64
-                ),
-            });
-        } else if snow_depth < 1.0 && outdoor_temp.unwrap_or(-99.0) >= 5.0 {
-            let bike = bike_assessment(outdoor_temp.unwrap_or(0.0), wind_ms, precip.as_ref());
-            cards.push(InsightCard {
-                kind: InsightKind::Bike,
-                title: "Велосипед".to_owned(),
-                grade: Some(bike.grade.to_owned()),
-                text: bike.text,
-            });
-        }
-
-        // 5. Снегопад / зимний фон / дача и почва — по сезону.
-        let today_day = input
-            .forecast
-            .and_then(|f| f.daily.iter().find(|d| d.date == today));
-        let snowfall_24h = today_day.and_then(|d| d.snowfall_sum_cm).unwrap_or(0.0);
-        if snowfall_24h >= 6.0 {
-            cards.push(InsightCard {
-                kind: InsightKind::Nature,
-                title: "Снегопад".to_owned(),
-                grade: Some("Сильный".to_owned()),
-                text: format!("выпадет {} см снега, перемёты", snowfall_24h.round() as i64),
-            });
-        } else if snow_depth < 1.0 {
-            let month = today.month();
-            let warm_season = (5..=9).contains(&month) && outdoor_temp.unwrap_or(-99.0) > 3.0;
-            if warm_season {
-                let (grade, text) =
-                    dacha_ground_note(snow_depth, outdoor_temp, input, today, soil_temp_c);
-                cards.push(InsightCard {
-                    kind: InsightKind::Nature,
-                    title: "Почва и грунт".to_owned(),
-                    grade: Some(grade.to_owned()),
-                    text,
-                });
-            } else {
-                let min_temp = today_day
-                    .and_then(|day| day.temperature_min_c)
-                    .unwrap_or(0.0);
-                let max_temp = today_day
-                    .and_then(|day| day.temperature_max_c)
-                    .unwrap_or(0.0);
-                let precipitation = today_day
-                    .and_then(|day| day.precipitation_sum_mm)
-                    .unwrap_or(0.0);
-                let (grade, text) = road_conditions_note(min_temp, max_temp, precipitation);
-                cards.push(InsightCard {
-                    kind: InsightKind::Nature,
-                    title: "Дороги и покрытие".to_owned(),
-                    grade: Some(grade.to_owned()),
-                    text,
-                });
-            }
-        } else if snow_depth >= 1.0 {
-            cards.push(InsightCard {
-                kind: InsightKind::Nature,
-                title: "Снежный покров".to_owned(),
-                grade: Some(format!("{} см", snow_depth.round() as i64)),
-                text: "гололедица на дорогах".to_owned(),
-            });
-        }
-
-        // 6. Геомагнитный фон.
-        let kp: f32 = 2.0;
-        let kp_grade = if kp < 4.0 {
-            "Спокойное"
-        } else if kp < 5.0 {
-            "Возмущённое"
-        } else {
-            "Буря"
-        };
-        cards.push(InsightCard {
-            kind: InsightKind::Magnet,
-            title: "Магнитное поле".to_owned(),
-            grade: Some(kp_grade.to_owned()),
-            text: format!(
-                "Kp {}, УФ-индекс {}",
-                kp.round() as i64,
-                uv_phrase(uv_index)
-            ),
-        });
-
-        Self {
-            holidays_today,
-            cards,
-        }
-    }
-}
-
-struct RunVerdict {
-    grade: &'static str,
-    text: String,
-}
-
-fn run_assessment(
-    outdoor_temp: Option<f32>,
-    feels: Option<f32>,
-    snow_depth: f32,
-    precip: Option<&PrecipWindow>,
-) -> RunVerdict {
-    let t = outdoor_temp.unwrap_or(0.0);
-    let f = feels.unwrap_or(t);
-    let precision = |g| RunVerdict {
-        grade: g,
-        text: format!(
-            "ощущается как {}, {}",
-            fmt_signed_deg(feels),
-            surface_phrase(t, snow_depth)
-        ),
-    };
-    // Шкала бега: удобная температура и лёгкое покрытие — Хорошо.
-    let grade = if f < -25.0 {
-        "Очень плохо"
-    } else if f < -15.0 {
-        "Плохо"
-    } else if precip.is_some() && precip.is_some_and(|p| p.mm_max >= 0.5) {
-        "Средне"
-    } else if (-6.0..=5.0).contains(&f) {
-        "Хорошо"
-    } else {
-        "Средне"
-    };
-    precision(grade)
-}
-
-struct BikeVerdict {
-    grade: &'static str,
-    text: String,
-}
-
-fn bike_assessment(temp: f32, wind_ms: Option<f32>, precip: Option<&PrecipWindow>) -> BikeVerdict {
-    let wind = wind_ms.unwrap_or(0.0);
-    let grade = if precip.is_some_and(|p| p.mm_max >= 1.0) {
-        "Плохо"
-    } else if temp >= 15.0 && wind < 8.0 {
-        "Отлично"
-    } else if wind >= 12.0 {
-        "Плохо"
-    } else {
-        "Хорошо"
-    };
-    BikeVerdict {
-        grade,
-        text: format!(
-            "{}, ветер {}, сухо",
-            fmt_signed_deg(Some(temp)),
-            wind_phrase(Some(wind))
-        ),
-    }
-}
-
-fn surface_phrase(temp: f32, snow_depth: f32) -> String {
-    if snow_depth >= 2.0 && temp < 0.0 {
-        "с лёгким снегом".to_owned()
-    } else if temp <= 0.0 {
-        "с ледяной коркой".to_owned()
-    } else {
-        "сухой асфальт".to_owned()
-    }
-}
-
-type WalkGrade = &'static str;
-fn walk_grade_c(
-    feels: Option<f32>,
-    wind_ms: Option<f32>,
-    precip: Option<&PrecipWindow>,
-) -> WalkGrade {
-    let f = feels.unwrap_or(0.0);
-    let w = wind_ms.unwrap_or(0.0);
-    if f < -25.0 || w >= 15.0 {
-        "Очень плохо"
-    } else if f < -15.0 || (precip.is_some_and(|p| p.mm_max >= 2.0)) {
-        "Плохо"
-    } else if f < -8.0 || w >= 10.0 {
-        "Средне"
-    } else if (-2.0..=22.0).contains(&f) && w < 8.0 {
-        "Отлично"
-    } else {
-        "Хорошо"
-    }
-}
-
-fn wind_phrase(wind_ms: Option<f32>) -> String {
-    match wind_ms {
-        Some(v) if v < 1.0 => "штиль".to_owned(),
-        Some(v) if v < 5.0 => format!("слабый {} м/с", round1(v)),
-        Some(v) if v < 10.0 => format!("умеренный {} м/с", round1(v)),
-        Some(v) if v < 14.0 => format!("свежий {} м/с", round1(v)),
-        Some(v) => format!("сильный {} м/с", round1(v)),
-        None => "нет данных".to_owned(),
-    }
-}
-
-fn uv_phrase(uv: f32) -> &'static str {
-    if uv < 3.0 {
-        "низкий"
-    } else if uv < 6.0 {
-        "умеренный"
-    } else if uv < 8.0 {
-        "высокий"
-    } else if uv < 11.0 {
-        "очень высокий"
-    } else {
-        "экстремальный"
-    }
-}
-
-fn fmt_signed_deg(value: Option<f32>) -> String {
-    match value {
-        Some(v) => format!("{}°", fmt_signed_num(v)),
-        None => "—".to_owned(),
-    }
-}
-
-fn fmt_signed_num(v: f32) -> String {
-    let rounded = v.round();
-    if rounded > 0.0 {
-        format!("+{rounded}")
-    } else {
-        format!("{rounded}")
-    }
-}
-
-fn round1(v: f32) -> String {
-    format!("{:.1}", (v * 10.0).round() / 10.0)
-}
+pub use crate::insights::{InsightCard, InsightKind, InsightsScreenView};
 
 /// Окно осадков на ближайшие 24 часа по часовому ряду.
 struct PrecipWindow {
@@ -1009,11 +671,11 @@ fn next_24h_precip(
     let mut snow_votes = 0u32;
     let mut rain_votes = 0u32;
     for hour in &forecast.hourly {
-        if hour.at + chrono::Duration::hours(1) <= now {
+        if hour.at <= now {
             continue;
         }
-        if hour.at >= win_end {
-            break;
+        if hour.at > win_end {
+            continue;
         }
         let mm = hour.precipitation_mm.unwrap_or(0.0);
         let prob = hour.precipitation_probability_pct.unwrap_or(0.0).round();
@@ -1138,66 +800,6 @@ fn weather_code_description(code: u8) -> &'static str {
         85 | 86 => "Снегопад",
         95..=99 => "Гроза",
         _ => "Облачно",
-    }
-}
-
-/// Почва и грунт в тёплом/посадочном сезоне (без снежного покрова).
-/// Возвращает (статус-оценка, текст). Статус определяет цвет бейджа на клиенте.
-fn dacha_ground_note(
-    _snow_depth: f32,
-    _outdoor_temp: Option<f32>,
-    input: &ReportInput<'_>,
-    today: chrono::NaiveDate,
-    soil_temp_c: Option<f32>,
-) -> (&'static str, String) {
-    let min_temp = input
-        .forecast
-        .as_ref()
-        .and_then(|f| {
-            f.daily
-                .iter()
-                .find(|d| d.date == today)
-                .and_then(|d| d.temperature_min_c)
-        })
-        .unwrap_or(0.0);
-    if min_temp < 0.0 {
-        (
-            "Заморозки",
-            format!("ночью до {}, грунт промёрз", fmt_signed_deg(Some(min_temp))),
-        )
-    } else if let Some(soil) = soil_temp_c {
-        if soil > 5.0 {
-            (
-                "Прогрев",
-                format!("почва {}, влажность в норме", fmt_signed_deg(Some(soil))),
-            )
-        } else {
-            ("Норма", "без заморозков, влажность в норме".to_owned())
-        }
-    } else {
-        ("Норма", "без заморозков, влажность в норме".to_owned())
-    }
-}
-
-/// Дороги и покрытие в холодный сезон, когда снежного покрова ещё нет.
-/// Возвращает (статус-оценка, текст); статус задаёт цвет бейджа на клиенте.
-fn road_conditions_note(
-    min_temp: f32,
-    max_temp: f32,
-    precipitation_mm: f32,
-) -> (&'static str, String) {
-    if min_temp < 0.0 && (max_temp >= -1.0 || precipitation_mm >= 0.1) {
-        (
-            "Гололедица",
-            "переход через 0°, местами скользко".to_owned(),
-        )
-    } else if min_temp <= -5.0 {
-        ("Морозно", "сухое промёрзшее покрытие".to_owned())
-    } else {
-        (
-            "Влажно",
-            "мокрое покрытие, без сильного гололёда".to_owned(),
-        )
     }
 }
 
@@ -1481,6 +1083,7 @@ mod tests {
     #[test]
     fn dashboard_with_forecast_and_sensors() {
         let forecast = ForecastSnapshot {
+            kp_index: Some(4.67),
             schema_version: 1,
             fetched_at: now(),
             valid_from: now(),
@@ -1574,11 +1177,13 @@ mod tests {
         assert_eq!(view.today_min_temp_c, Some(-6.0));
         assert_eq!(view.tomorrow_max_temp_c, Some(-2.0));
         assert_eq!(view.tomorrow_min_temp_c, Some(-7.0));
+        assert_eq!(view.kp_index, Some(4.67));
     }
 
     #[test]
     fn pressure_display_value_pascal() {
         let forecast = ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: now(),
             valid_from: now(),
@@ -1615,6 +1220,7 @@ mod tests {
     #[test]
     fn pressure_display_value_mmhg() {
         let forecast = ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: now(),
             valid_from: now(),
@@ -1675,6 +1281,7 @@ mod tests {
     #[test]
     fn hourly_screen_builds_from_forecast() {
         let forecast = ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: now(),
             valid_from: now(),
@@ -1744,6 +1351,7 @@ mod tests {
     #[test]
     fn weekly_screen_builds_seven_days() {
         let forecast = ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: now(),
             valid_from: now(),
@@ -1808,6 +1416,7 @@ mod tests {
             uv_index: None,
         };
         let forecast = ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: now(),
             valid_from: now(),
@@ -1891,6 +1500,7 @@ mod tests {
     #[test]
     fn insights_screen_builds() {
         let forecast = ForecastSnapshot {
+            kp_index: Some(3.33),
             schema_version: 1,
             fetched_at: now(),
             valid_from: now(),
@@ -1947,7 +1557,20 @@ mod tests {
         };
         let config = config();
         let view = InsightsScreenView::from_input(&input, &config);
-        assert!(!view.cards.is_empty());
+        assert_eq!(view.cards.len(), 6);
+        let titles: Vec<&str> = view.cards.iter().map(|card| card.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Прогулка",
+                "Бег",
+                "Лыжи",
+                "Дороги",
+                "Маг. поле",
+                "УФ-индекс"
+            ]
+        );
+        assert_eq!(view.cards[4].text, "Kp 3.3");
     }
 
     #[test]
@@ -1990,6 +1613,7 @@ mod tests {
     #[test]
     fn graphs_view_contains_temp_points() {
         let forecast = ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: now(),
             valid_from: now() - chrono::Duration::hours(30),
@@ -2067,8 +1691,13 @@ mod tests {
                 .iter()
                 .any(|card| card.kind == InsightKind::Walk && card.grade.is_some())
         );
-        // 5 см снега: лыжная трасса не объявляется, и фразы про 15 см нет.
-        assert!(!view.cards.iter().any(|card| card.kind == InsightKind::Ski));
+        let ski = view
+            .cards
+            .iter()
+            .find(|card| card.kind == InsightKind::Ski)
+            .expect("always visible season card");
+        assert_eq!(ski.grade.as_deref(), Some("Средне"));
+        assert_eq!(ski.text, "покров 5 см");
         assert!(!view.cards.iter().any(|card| card.text.contains("15 см")));
     }
 
@@ -2091,7 +1720,12 @@ mod tests {
             baro_trend: None,
         };
         let view = InsightsScreenView::from_input(&input, &config());
-        assert!(view.cards.iter().any(|card| card.kind == InsightKind::Ski));
+        let ski = view
+            .cards
+            .iter()
+            .find(|card| card.kind == InsightKind::Ski)
+            .expect("thick snow card");
+        assert_eq!(ski.grade.as_deref(), Some("Отлично"));
     }
 
     #[test]
@@ -2116,14 +1750,22 @@ mod tests {
         let road = view
             .cards
             .iter()
-            .find(|card| card.title == "Дороги и покрытие")
-            .expect("cold season card");
+            .find(|card| card.title == "Дороги")
+            .expect("roads card");
         assert_eq!(road.grade.as_deref(), Some("Гололедица"));
-        assert!(!view.cards.iter().any(|card| card.title == "Почва и грунт"));
+        let bike = view
+            .cards
+            .iter()
+            .find(|card| card.kind == InsightKind::Bike)
+            .expect("cold no-snow bike card");
+        assert_eq!(bike.title, "Велосипед");
+        assert_eq!(bike.grade.as_deref(), Some("Плохо"));
+        assert_eq!(bike.text, "холодно, снега нет");
     }
 
     fn some_forecast_with(base: DateTime<Utc>, snow_depth: f32, temp: f32) -> ForecastSnapshot {
         ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: base,
             valid_from: base,
@@ -2166,6 +1808,78 @@ mod tests {
     }
 
     #[test]
+    fn insights_holiday_replaces_uv_as_last_card() {
+        let forecast = some_forecast_with(now(), 0.0, 12.0);
+        let holiday = crate::HolidayEvent {
+            title: "День тестирования".to_owned(),
+            token: "hol_test".to_owned(),
+        };
+        let input = ReportInput {
+            now: now(),
+            connected: true,
+            outdoor: Some(&crate::OutdoorReading {
+                temperature_c: 12.0,
+                sampled_at: now(),
+            }),
+            indoor: None,
+            forecast: Some(&forecast),
+            freshness: ForecastFreshness::Fresh {
+                age: chrono::Duration::minutes(5),
+            },
+            holidays: &[holiday],
+            baro_trend: None,
+        };
+        let view = InsightsScreenView::from_input(&input, &config());
+        assert_eq!(view.cards.len(), 6);
+        let last = view.cards.last().unwrap();
+        assert_eq!(last.kind, InsightKind::Holiday);
+        assert_eq!(last.title, "Праздник");
+        assert_eq!(last.grade, None);
+        assert_eq!(last.text, "День тестирования");
+    }
+
+    #[test]
+    fn insights_show_no_data_without_measurements() {
+        let input = input();
+        let view = InsightsScreenView::from_input(&input, &config());
+        assert_eq!(view.cards.len(), 6);
+        assert_eq!(view.cards[0].grade.as_deref(), Some("Нет данных"));
+        assert_eq!(view.cards[1].grade.as_deref(), Some("Нет данных"));
+        assert_eq!(view.cards[2].grade.as_deref(), Some("Нет данных"));
+        assert_eq!(view.cards[3].grade.as_deref(), Some("Нет данных"));
+        assert_eq!(view.cards[4].grade.as_deref(), Some("Нет данных"));
+        assert_eq!(view.cards[5].grade.as_deref(), Some("Нет данных"));
+    }
+
+    #[test]
+    fn insights_bike_grade_when_warm_and_dry() {
+        let forecast = some_forecast_with(now(), 0.0, 20.0);
+        let input = ReportInput {
+            now: now(),
+            connected: true,
+            outdoor: Some(&crate::OutdoorReading {
+                temperature_c: 20.0,
+                sampled_at: now(),
+            }),
+            indoor: None,
+            forecast: Some(&forecast),
+            freshness: ForecastFreshness::Fresh {
+                age: chrono::Duration::minutes(5),
+            },
+            holidays: &[],
+            baro_trend: None,
+        };
+        let view = InsightsScreenView::from_input(&input, &config());
+        let bike = view
+            .cards
+            .iter()
+            .find(|card| card.kind == InsightKind::Bike)
+            .expect("warm bike card");
+        assert_eq!(bike.title, "Велосипед");
+        assert_eq!(bike.grade.as_deref(), Some("Отлично"));
+    }
+
+    #[test]
     fn settings_screen_builds() {
         let config = config();
         let view = SettingsScreenView::from_input(&config, "192.168.1.50", 8080);
@@ -2184,6 +1898,7 @@ mod tests {
     #[test]
     fn station_ui_state_builds() {
         let forecast = ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: now(),
             valid_from: now(),

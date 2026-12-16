@@ -210,6 +210,7 @@ fn test_forecast() -> &'static ForecastSnapshot {
     FORECAST.get_or_init(|| {
         let now = Utc.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).unwrap();
         ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at: now,
             valid_from: now,

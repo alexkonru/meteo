@@ -7,7 +7,8 @@
 use crate::prelude::*;
 
 pub const MAGIC: u32 = 0x4D45_5453;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+pub const LEGACY_VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 16;
 pub const DEFAULT_MAX_PAYLOAD: usize = 4_000;
 
@@ -45,15 +46,19 @@ impl RecordHeader {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let header = Self::decode_raw(bytes)?;
+        (header.magic == MAGIC && header.version == VERSION).then_some(header)
+    }
+
+    fn decode_raw(bytes: &[u8]) -> Option<Self> {
         let bytes: &[u8; HEADER_LEN] = bytes.get(..HEADER_LEN)?.try_into().ok()?;
-        let header = Self {
+        Some(Self {
             magic: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
             version: u16::from_le_bytes(bytes[4..6].try_into().ok()?),
             payload_len: u16::from_le_bytes(bytes[6..8].try_into().ok()?),
             generation: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
             crc32: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
-        };
-        (header.magic == MAGIC && header.version == VERSION).then_some(header)
+        })
     }
 }
 
@@ -73,7 +78,20 @@ pub fn encode_record(generation: u32, payload: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn decode_record(record: &[u8], max_payload: usize) -> Option<(RecordHeader, &[u8])> {
-    let header = RecordHeader::decode(record)?;
+    decode_record_compatible(record, max_payload, false)
+}
+
+pub fn decode_record_compatible(
+    record: &[u8],
+    max_payload: usize,
+    allow_legacy: bool,
+) -> Option<(RecordHeader, &[u8])> {
+    let header = RecordHeader::decode_raw(record)?;
+    let version_ok = header.magic == MAGIC
+        && (header.version == VERSION || (allow_legacy && header.version == LEGACY_VERSION));
+    if !version_ok {
+        return None;
+    }
     let payload_len = header.payload_len as usize;
     if payload_len > max_payload || payload_len > DEFAULT_MAX_PAYLOAD {
         return None;
@@ -130,6 +148,32 @@ mod tests {
         let mut encoded = header.encode();
         encoded[4] = 99;
         assert_eq!(RecordHeader::decode(&encoded), None);
+    }
+
+    #[test]
+    fn rejects_previous_record_version() {
+        let payload = b"legacy";
+        let header = RecordHeader::new(payload, 1).unwrap();
+        let mut encoded = header.encode();
+        encoded[4] = 1;
+        encoded[5] = 0;
+        assert_eq!(RecordHeader::decode(&encoded), None);
+    }
+
+    #[test]
+    fn legacy_record_only_decodes_when_explicitly_allowed() {
+        let mut record = encode_record(1, b"legacy").unwrap();
+        record[4..6].copy_from_slice(&LEGACY_VERSION.to_le_bytes());
+        assert!(decode_record(&record, DEFAULT_MAX_PAYLOAD).is_none());
+        assert!(decode_record_compatible(&record, DEFAULT_MAX_PAYLOAD, true).is_some());
+    }
+
+    #[test]
+    fn record_with_kp_payload_round_trips() {
+        let payload = [0x01, 0x02, 0xFC, 0x40];
+        let record = encode_record(5, &payload).unwrap();
+        let (_, decoded) = decode_record(&record, DEFAULT_MAX_PAYLOAD).unwrap();
+        assert_eq!(decoded, payload);
     }
 
     #[test]

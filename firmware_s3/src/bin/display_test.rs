@@ -100,6 +100,7 @@ fn read_xpt2046(spi: &mut Spi<'_, Blocking>, t_cs: &mut Output<'_>) -> (u16, u16
 
 #[esp_hal::main]
 fn main() -> ! {
+    esp_alloc::heap_allocator!(size: 16 * 1024);
     let peripherals = init(HalConfig::default().with_cpu_clock(CpuClock::max()));
     let delay = Delay::new();
 

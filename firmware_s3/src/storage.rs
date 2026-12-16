@@ -11,7 +11,7 @@ use core::cell::RefCell;
 
 use core_logic::config::StationConfig;
 use core_logic::flash_format::{
-    decode_record, encode_record, select_latest, RecordMeta, DEFAULT_MAX_PAYLOAD,
+    decode_record_compatible, encode_record, select_latest, RecordMeta, DEFAULT_MAX_PAYLOAD,
 };
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
@@ -36,21 +36,25 @@ pub const VOICE_PACK_MAX_BYTES: usize = 0x0046_0000;
 struct Slot {
     start: u32,
     sectors: u16,
+    accept_legacy_version: bool,
 }
 
 const CONFIG_SLOT: Slot = Slot {
     start: CONFIG_START,
     sectors: CONFIG_SECTORS,
+    accept_legacy_version: true,
 };
 
 const FORECAST_SLOT: Slot = Slot {
     start: FORECAST_START,
     sectors: FORECAST_SECTORS,
+    accept_legacy_version: false,
 };
 
 const HISTORY_SLOT: Slot = Slot {
     start: HISTORY_START,
     sectors: HISTORY_SECTORS,
+    accept_legacy_version: true,
 };
 
 pub struct Storage {
@@ -108,7 +112,9 @@ fn load_slot(storage: &mut Storage, slot: Slot) -> Result<Option<(Vec<u8>, u32)>
             .flash
             .read(offset, &mut raw[..])
             .map_err(|_| StorageError::Io)?;
-        let Some((header, payload)) = decode_record(raw, DEFAULT_MAX_PAYLOAD) else {
+        let Some((header, payload)) =
+            decode_record_compatible(raw, DEFAULT_MAX_PAYLOAD, slot.accept_legacy_version)
+        else {
             continue;
         };
         let meta = RecordMeta {
@@ -140,7 +146,9 @@ fn save_slot(storage: &mut Storage, slot: Slot, payload: &[u8]) -> Result<u32, S
             .flash
             .read(offset, &mut sector)
             .map_err(|_| StorageError::Io)?;
-        if let Some((header, _)) = decode_record(&sector, DEFAULT_MAX_PAYLOAD) {
+        if let Some((header, _)) =
+            decode_record_compatible(&sector, DEFAULT_MAX_PAYLOAD, slot.accept_legacy_version)
+        {
             records.push(RecordMeta {
                 sector: index,
                 generation: header.generation,
@@ -197,7 +205,12 @@ pub fn save_config(config: &StationConfig) -> Result<u32, StorageError> {
 pub fn load_forecast_cache() -> Option<CachedForecast> {
     with_storage(|storage| {
         let (payload, _) = load_slot(storage, FORECAST_SLOT).ok().flatten()?;
-        postcard::from_bytes(&payload).ok()
+        if let Ok(cache) = postcard::from_bytes(&payload) {
+            return Some(cache);
+        }
+        let mut legacy_payload = payload;
+        legacy_payload.push(0);
+        postcard::from_bytes(&legacy_payload).ok()
     })
     .flatten()
 }
@@ -244,6 +257,7 @@ pub struct CachedForecast {
     pub longitude: f64,
     pub view: CachedView,
     pub pressure_24h: Vec<GraphPoint>,
+    pub fresh_snow_cm: Option<f32>,
 }
 
 impl CachedForecast {
@@ -260,11 +274,14 @@ impl CachedForecast {
             longitude,
             view: CachedView::from(view),
             pressure_24h,
+            fresh_snow_cm: view.outdoor_fresh_snow_cm,
         }
     }
 
     pub fn into_parts(self) -> (ForecastView, Vec<GraphPoint>) {
-        (self.view.into_view(), self.pressure_24h)
+        let mut view = self.view.into_view();
+        view.outdoor_fresh_snow_cm = self.fresh_snow_cm;
+        (view, self.pressure_24h)
     }
 }
 
@@ -290,6 +307,7 @@ pub struct CachedView {
     pub pressure_history: Vec<GraphPoint>,
     pub pressure_msl_reference_hpa: Option<f32>,
     pub outdoor_aqi_eu: Option<u16>,
+    pub outdoor_kp_index: Option<f32>,
     pub precip_24h_sum_mm: f32,
     pub precip_24h_max_prob_pct: Option<f32>,
 }
@@ -317,6 +335,7 @@ impl From<ForecastView> for CachedView {
             pressure_history: view.pressure_history[..view.pressure_history_len as usize].to_vec(),
             pressure_msl_reference_hpa: view.pressure_msl_reference_hpa,
             outdoor_aqi_eu: view.outdoor_aqi_eu,
+            outdoor_kp_index: view.outdoor_kp_index,
             precip_24h_sum_mm: view.precip_24h_sum_mm,
             precip_24h_max_prob_pct: view.precip_24h_max_prob_pct,
         }
@@ -362,6 +381,7 @@ impl CachedView {
 
         view.pressure_msl_reference_hpa = self.pressure_msl_reference_hpa;
         view.outdoor_aqi_eu = self.outdoor_aqi_eu;
+        view.outdoor_kp_index = self.outdoor_kp_index;
         view.precip_24h_sum_mm = self.precip_24h_sum_mm;
         view.precip_24h_max_prob_pct = self.precip_24h_max_prob_pct;
         view

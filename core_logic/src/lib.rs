@@ -26,6 +26,10 @@ pub mod config;
 pub mod flash_format;
 pub mod geocoding;
 pub mod history;
+mod holiday_data;
+pub mod holidays;
+pub mod insights;
+pub mod noaa_swpc;
 pub mod open_meteo;
 pub mod report;
 pub mod screen;
@@ -131,6 +135,9 @@ pub struct ForecastSnapshot {
     pub longitude: f64,
     pub timezone: String,
     pub source: String,
+    /// Latest planetary K-index from NOAA SWPC, when available.
+    #[serde(default)]
+    pub kp_index: Option<f32>,
     pub hourly: Vec<HourlyForecast>,
     pub daily: Vec<DailyForecast>,
 }
@@ -148,6 +155,7 @@ impl ForecastSnapshot {
         if self.valid_until <= self.valid_from {
             return Err(ValidationError::InvalidForecastInterval);
         }
+        validate_optional("kp index", self.kp_index, 0.0, 9.0)?;
         if self.daily.is_empty() || self.daily.len() > FORECAST_DAYS {
             return Err(ValidationError::InvalidDailyForecastLength(
                 self.daily.len(),
@@ -407,6 +415,7 @@ mod tests {
     fn sample_forecast(fetched_at: DateTime<Utc>) -> ForecastSnapshot {
         let valid_from = "2026-01-01T00:00:00Z".parse().unwrap();
         ForecastSnapshot {
+            kp_index: None,
             schema_version: 1,
             fetched_at,
             valid_from,

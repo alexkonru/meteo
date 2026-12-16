@@ -8,6 +8,8 @@ use crate::font_data::{
 };
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use core_logic::config::{AnimationMode, StationConfig, VoiceProfile, WindSpeedUnit};
+use core_logic::holidays::holiday_titles_on;
+use core_logic::insights::{build_insight_cards, InsightCard, InsightInput};
 use core_logic::report::{
     compute_dew_point_c, compute_indoor_apparent_temperature_c, resolve_outdoor_apparent_c,
     PressureUnit,
@@ -312,6 +314,7 @@ pub struct ForecastView {
     pub outdoor_weather_code: Option<u8>,
     pub outdoor_uv_index: Option<f32>,
     pub outdoor_snow_depth_cm: Option<f32>,
+    pub outdoor_fresh_snow_cm: Option<f32>,
     pub outdoor_visibility_km: Option<f32>,
     pub sunrise_minutes: Option<u16>,
     pub sunset_minutes: Option<u16>,
@@ -326,6 +329,7 @@ pub struct ForecastView {
     pub pressure_history: [GraphPoint; GRAPH_POINTS],
     pub pressure_msl_reference_hpa: Option<f32>,
     pub outdoor_aqi_eu: Option<u16>,
+    pub outdoor_kp_index: Option<f32>,
     pub precip_24h_sum_mm: f32,
     pub precip_24h_max_prob_pct: Option<f32>,
 }
@@ -343,6 +347,7 @@ impl Default for ForecastView {
             outdoor_weather_code: None,
             outdoor_uv_index: None,
             outdoor_snow_depth_cm: None,
+            outdoor_fresh_snow_cm: None,
             outdoor_visibility_km: None,
             sunrise_minutes: None,
             sunset_minutes: None,
@@ -357,6 +362,7 @@ impl Default for ForecastView {
             pressure_history: [GraphPoint::default(); GRAPH_POINTS],
             pressure_msl_reference_hpa: None,
             outdoor_aqi_eu: None,
+            outdoor_kp_index: None,
             precip_24h_sum_mm: 0.0,
             precip_24h_max_prob_pct: None,
         }
@@ -655,12 +661,6 @@ impl RenderCache {
             photo_revision: data.photo_revision,
         })
     }
-}
-
-struct InsightCardView {
-    title: &'static str,
-    grade: &'static str,
-    text: String,
 }
 
 pub struct Backlight {
@@ -3260,20 +3260,21 @@ impl Display {
                 y + 6,
                 104,
                 20,
-                card.title,
+                &card.title,
                 &[&FONT_13_BOLD, &FONT_13_REG],
                 COL_TEXT,
                 COL_BG,
                 Align::Left,
             );
-            let color = grade_color(card.grade);
+            let grade = card.grade.as_deref().unwrap_or("");
+            let color = grade_color(grade);
             self.fill_rect(136, y + 3, 102, row_h - 8, COL_GRAPH_BG);
             self.render_text_fit(
                 140,
                 y + 7,
                 94,
                 row_h - 16,
-                card.grade,
+                grade,
                 &[&FONT_13_BOLD, &FONT_13_REG],
                 color,
                 COL_GRAPH_BG,
@@ -3740,6 +3741,7 @@ impl Display {
                 }
                 Screen::Insights => {
                     if previous.forecast != cache.forecast
+                        || previous.fields.date != cache.fields.date
                         || previous.fields.outdoor_temp != cache.fields.outdoor_temp
                         || previous.fields.outdoor_feels != cache.fields.outdoor_feels
                     {
@@ -3803,19 +3805,6 @@ fn uv_phrase(uv: Option<f32>) -> &'static str {
     }
 }
 
-fn wind_phrase(wind: Option<f32>, gust: Option<f32>) -> &'static str {
-    if gust.is_some_and(|value| value >= 10.0) {
-        return "порывистый ветер";
-    }
-    match wind {
-        Some(value) if value < 2.0 => "штиль",
-        Some(value) if value < 5.0 => "слабый ветер",
-        Some(value) if value < 9.0 => "умеренный ветер",
-        Some(_) => "сильный ветер",
-        None => "ветер —",
-    }
-}
-
 fn config_url(ip: Option<[u8; 4]>) -> String {
     match ip {
         Some(octets) => format!(
@@ -3867,42 +3856,24 @@ fn fmt_int_temp(value: Option<f32>) -> String {
 fn grade_color(grade: &str) -> u16 {
     match grade {
         "Отлично" | "Спокойное" | "Спокойно" | "Сухо" => COL_GREEN,
-        "Хорошо" | "Норма" | "Морозно" | "Идёт снег" | "Небольшие" => {
+        "Хорошо" | "Норма" | "Морозно" | "Влажно" | "Идёт снег" | "Небольшие" => {
             COL_ACCENT
         }
-        "Средне" | "Дождь" | "Возмущённое" | "Порывистый" | "Идёт дождь" | "Осадки" => {
-            COL_YELLOW
+        "Средне"
+        | "Дождь"
+        | "Неспокойно"
+        | "Возмущённое"
+        | "Порывистый"
+        | "Идёт дождь"
+        | "Осадки" => COL_YELLOW,
+        "Плохо" | "Очень плохо" | "Сильный" | "Буря" | "Гололедица" => {
+            COL_RED
         }
-        "Плохо" | "Очень плохо" | "Сильный" | "Буря" => COL_RED,
         _ => COL_MUTED,
     }
 }
 
-fn temperature_grade(temp: Option<f32>) -> &'static str {
-    match temp {
-        Some(value) if (18.0..=26.0).contains(&value) => "Отлично",
-        Some(value) if (10.0..18.0).contains(&value) => "Хорошо",
-        Some(value) if (0.0..10.0).contains(&value) => "Средне",
-        Some(_) => "Плохо",
-        None => "Нет данных",
-    }
-}
-
-fn wind_grade(wind: Option<f32>, gust: Option<f32>) -> &'static str {
-    let wind = wind.unwrap_or(0.0);
-    let gust = gust.unwrap_or(0.0);
-    if wind >= 9.0 || gust >= 15.0 {
-        "Сильный"
-    } else if wind >= 5.0 || gust >= 10.0 {
-        "Порывистый"
-    } else if wind >= 2.0 {
-        "Норма"
-    } else {
-        "Спокойно"
-    }
-}
-
-fn insight_cards(data: &UiData<'_>) -> [InsightCardView; INSIGHT_SLOTS] {
+fn insight_cards(data: &UiData<'_>) -> [InsightCard; INSIGHT_SLOTS] {
     let forecast = &data.forecast;
     let temp = data.outdoor_c;
     let wind_kmh = forecast.outdoor_wind_ms.map(|value| value * 3.6);
@@ -3919,118 +3890,47 @@ fn insight_cards(data: &UiData<'_>) -> [InsightCardView; INSIGHT_SLOTS] {
         })
         .or(forecast.outdoor_apparent_c)
         .or(temp);
-    let wind = forecast.outdoor_wind_ms;
-    let gust = forecast.outdoor_gust_ms;
     let prob = forecast
         .precip_24h_max_prob_pct
-        .or(forecast.outdoor_precipitation_probability_pct)
-        .unwrap_or(0.0);
-    let precip_sum = forecast.precip_24h_sum_mm;
-    let current_precip = forecast.outdoor_precipitation_mm.unwrap_or(0.0);
-    let snow = forecast.outdoor_snow_depth_cm.unwrap_or(0.0);
-    let uv = forecast.outdoor_uv_index.unwrap_or(0.0);
-
-    let walk_grade = if prob >= 70.0 || wind.is_some_and(|value| value >= 9.0) {
-        "Плохо"
-    } else if prob >= 40.0 || feels.is_some_and(|value| value < 0.0) {
-        "Средне"
+        .or(forecast.outdoor_precipitation_probability_pct);
+    let local_date = data
+        .unix_seconds
+        .and_then(|unix| {
+            DateTime::<Utc>::from_timestamp(unix as i64 + data.config.utc_offset_seconds as i64, 0)
+        })
+        .map(|value| value.date_naive());
+    let road_day = local_date.and_then(|today| {
+        forecast
+            .daily
+            .iter()
+            .take(forecast.daily_len as usize)
+            .find(|day| day.day == today.day() as u8 && day.month == today.month() as u8)
+    });
+    let holiday_titles = local_date.map(holiday_titles_on).unwrap_or_default();
+    let holiday_text = if holiday_titles.is_empty() {
+        None
     } else {
-        temperature_grade(feels)
-    };
-    let run_grade = if prob >= 60.0 || wind.is_some_and(|value| value >= 7.0) || snow >= 5.0 {
-        "Плохо"
-    } else if feels.is_some_and(|value| !(-10.0..=28.0).contains(&value)) {
-        "Средне"
-    } else {
-        "Хорошо"
-    };
-    let season = if snow >= 15.0 && temp.is_some_and(|value| value <= 0.0) {
-        ("Беговые лыжи", "Отлично", format!("покров {:.0} см", snow))
-    } else if snow >= 1.0 {
-        ("Лыжи", "Средне", format!("покров {:.0} см", snow))
-    } else {
-        let bike_grade = if current_precip >= 0.1
-            || prob >= 60.0
-            || wind.is_some_and(|value| value >= 10.0)
-            || gust.is_some_and(|value| value >= 12.0)
-        {
-            "Плохо"
-        } else {
-            temperature_grade(feels)
-        };
-        (
-            "Велосипед",
-            bike_grade,
-            format!(
-                "{}, {}",
-                fmt_temp_pref(temp, data.config.detailed_temp),
-                wind_phrase(wind, gust)
-            ),
-        )
-    };
-    let uv_grade = if uv < 3.0 {
-        "Хорошо"
-    } else if uv < 6.0 {
-        "Средне"
-    } else {
-        "Плохо"
-    };
-    let (precip_grade, precip_text) = if current_precip >= 0.1 {
-        let falling = match forecast.outdoor_weather_code {
-            Some(71..=77 | 85 | 86) => "Идёт снег",
-            Some(51..=67 | 80..=82 | 95..=99) => "Идёт дождь",
-            _ => "Осадки",
-        };
-        (falling, format!("за 24 ч {precip_sum:.1} мм"))
-    } else if precip_sum >= 2.0 {
-        ("Осадки", format!("за 24 ч {precip_sum:.1} мм"))
-    } else if precip_sum >= 0.1 {
-        ("Небольшие", format!("за 24 ч {precip_sum:.1} мм"))
-    } else {
-        ("Сухо", "без осадков".into())
-    };
-    let wind_text = match gust {
-        Some(value) => format!(
-            "{}, порывы {}",
-            fmt_wind_pref(wind, data.config.wind_speed_unit),
-            fmt_wind_pref(Some(value), data.config.wind_speed_unit)
-        ),
-        None => fmt_wind_pref(wind, data.config.wind_speed_unit),
+        Some(holiday_titles.join(", "))
     };
 
-    let card = |title: &'static str, grade: &'static str, text: String| InsightCardView {
-        title,
-        grade,
-        text,
+    let input = InsightInput {
+        detailed_temp: data.config.detailed_temp,
+        temperature_c: temp,
+        feels_like_c: feels,
+        wind_ms: forecast.outdoor_wind_ms,
+        gust_ms: forecast.outdoor_gust_ms,
+        precipitation_probability_pct: prob,
+        current_precipitation_mm: forecast.outdoor_precipitation_mm,
+        snow_depth_cm: forecast.outdoor_snow_depth_cm,
+        fresh_snow_cm: forecast.outdoor_fresh_snow_cm,
+        uv_index: forecast.outdoor_uv_index,
+        road_min_temp_c: road_day.and_then(|day| day.temperature_min_c),
+        road_max_temp_c: road_day.and_then(|day| day.temperature_max_c),
+        road_precipitation_mm: road_day.and_then(|day| day.precipitation_sum_mm),
+        kp_index: forecast.outdoor_kp_index,
+        holiday_text: holiday_text.as_deref(),
     };
-    [
-        card(
-            "Прогулка",
-            walk_grade,
-            format!(
-                "{}, {}",
-                fmt_temp_pref(temp, data.config.detailed_temp),
-                wind_phrase(wind, gust)
-            ),
-        ),
-        card(
-            "Бег на улице",
-            run_grade,
-            format!(
-                "ощущ. {}, осадки {}%",
-                fmt_temp_pref(feels, data.config.detailed_temp),
-                prob as u16
-            ),
-        ),
-        card(season.0, season.1, season.2),
-        card(
-            "УФ-индекс",
-            uv_grade,
-            format!("{} — {}", uv as u16, uv_phrase(Some(uv))),
-        ),
-        card("Осадки 24 ч", precip_grade, precip_text),
-        card("Ветер", wind_grade(wind, gust), wind_text),
-    ]
+    build_insight_cards(&input)
 }
 
 #[allow(clippy::manual_is_multiple_of)]
