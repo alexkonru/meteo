@@ -11,7 +11,7 @@ use chrono::{DateTime, Datelike, Utc};
 use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{select, Either};
@@ -53,7 +53,7 @@ use core_logic::noaa_swpc::parse_planetary_k_index;
 use core_logic::open_meteo::{parse_european_aqi, parse_forecast};
 use core_logic::report::{pressure_to_msl_hpa, resolve_outdoor_apparent_c, PressureUnit};
 use core_logic::voice::{build_weather_summary, WeatherSpeechInput};
-use core_logic::ForecastSnapshot;
+use core_logic::{ForecastSnapshot, FORECAST_EXPIRE_AFTER_SECS};
 use display::{
     screen_title, DailyView, Display, ForecastView, GraphPoint, HourlyView, TouchAction, UiData,
     UiState, GRAPH_POINTS,
@@ -164,6 +164,7 @@ static STATION_CONFIG: BlockingMutex<EspRawMutex, RefCell<Option<StationConfig>>
 static CONFIG_REVISION: AtomicU32 = AtomicU32::new(0);
 static PHOTO_REVISION: AtomicU32 = AtomicU32::new(0);
 static WEATHER_WAKE: Signal<EspRawMutex, ()> = Signal::new();
+static WEATHER_REFRESHING: AtomicBool = AtomicBool::new(false);
 static WIFI_WAKE: Signal<EspRawMutex, ()> = Signal::new();
 static NARODMON_WAKE: Signal<EspRawMutex, ()> = Signal::new();
 static NARODMON_STATUS: BlockingMutex<EspRawMutex, RefCell<String>> =
@@ -372,6 +373,25 @@ fn calibrated_pressure(
     })
 }
 
+fn forecast_view_age_secs(forecast: &ForecastView, unix: Option<u64>) -> Option<u64> {
+    if forecast.fetched_at_unix == 0 {
+        return None;
+    }
+    let now = unix?;
+    Some(now.saturating_sub(forecast.fetched_at_unix))
+}
+
+fn forecast_view_expired(forecast: &ForecastView, unix: Option<u64>) -> bool {
+    forecast_view_age_secs(forecast, unix)
+        .is_some_and(|age| age > FORECAST_EXPIRE_AFTER_SECS as u64)
+}
+
+fn forecast_cache_age_secs() -> Option<u64> {
+    let unix = now_unix()?;
+    let view = FORECAST_VIEW.lock(|cell| cell.get())?;
+    forecast_view_age_secs(&view, Some(unix))
+}
+
 fn effective_outdoor_c(
     config: &StationConfig,
     raw: Option<f32>,
@@ -379,6 +399,8 @@ fn effective_outdoor_c(
 ) -> Option<f32> {
     if config.outdoor_sensor_installed {
         raw
+    } else if forecast_view_expired(forecast, now_unix()) {
+        None
     } else {
         forecast.outdoor_current_temp_c
     }
@@ -408,6 +430,12 @@ fn build_summary_input(
     forecast: &ForecastView,
     pressure_history: &[GraphPoint],
 ) -> WeatherSpeechInput {
+    let empty_forecast = ForecastView::default();
+    let forecast = if forecast_view_expired(forecast, now_unix()) {
+        &empty_forecast
+    } else {
+        forecast
+    };
     let outdoor = LAST_OUTDOOR_TEMP.lock(|cell| cell.get());
     let outdoor_c = effective_outdoor_c(config, outdoor, forecast);
     let pressure_hpa = LAST_PRESSURE_HPA.lock(|cell| cell.get());
@@ -441,9 +469,12 @@ fn pressure_reference_temp(config: &StationConfig) -> Option<f32> {
     if config.outdoor_sensor_installed {
         LAST_OUTDOOR_TEMP.lock(|cell| cell.get())
     } else {
-        FORECAST_VIEW
-            .lock(|cell| cell.get())
-            .and_then(|forecast| forecast.outdoor_current_temp_c)
+        let view = FORECAST_VIEW.lock(|cell| cell.get())?;
+        if forecast_view_expired(&view, now_unix()) {
+            None
+        } else {
+            view.outdoor_current_temp_c
+        }
     }
 }
 
@@ -1347,126 +1378,124 @@ async fn sensor_task(
 
 #[embassy_executor::task]
 async fn time_weather_task(stack: Stack<'static>) -> ! {
+    let retry_delays = [10u64, 20, 30, 60];
+    let mut retry_index = 0usize;
+    let mut reason = "boot";
+
     loop {
         while !stack.is_config_up() {
             Timer::after(EmbassyDuration::from_secs(1)).await;
         }
 
-        let config = config_snapshot();
-        if let Some(unix) = sntp_sync(&stack).await {
-            TIME_SYNC.lock(|cell| {
-                cell.set(Some(TimeSync {
-                    unix_seconds: unix,
-                    synced_at: Instant::now(),
-                }))
-            });
-        }
-
-        let mut fetched = false;
-        for attempt in 1..=3u8 {
-            match fetch_forecast(stack, now_unix().unwrap_or(0), &config).await {
-                Ok(snapshot) => {
-                    let effective_unix = now_unix().unwrap_or(0);
-                    let fetched_at = DateTime::<Utc>::from_timestamp(effective_unix as i64, 0)
-                        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
-                    let raw_outdoor = LAST_OUTDOOR_TEMP.lock(|cell| cell.get());
-                    let outdoor_c = if config.outdoor_sensor_installed {
-                        raw_outdoor
-                    } else {
-                        snapshot
-                            .hourly
-                            .iter()
-                            .min_by_key(|hour| {
-                                (hour.at.timestamp() - fetched_at.timestamp()).unsigned_abs()
-                            })
-                            .and_then(|hour| hour.temperature_c)
-                    };
-                    let mut view = fill_forecast_view(
-                        &snapshot,
-                        fetched_at,
-                        outdoor_c,
-                        config.utc_offset_seconds,
-                        config.outdoor_sensor_installed,
-                    );
-                    drop(snapshot);
-                    let (previous_aqi, previous_kp) = FORECAST_VIEW
-                        .lock(|cell| cell.get())
-                        .map(|view| (view.outdoor_aqi_eu, view.outdoor_kp_index))
-                        .unwrap_or((None, None));
-                    match fetch_european_aqi_with_retry(stack, &config).await {
-                        Ok(aqi) => {
-                            view.outdoor_aqi_eu = Some(aqi);
-                            uart_println(format_args!("weather: AQI european={aqi}"));
-                        }
-                        Err(error) => {
-                            view.outdoor_aqi_eu = previous_aqi;
-                            uart_println(format_args!("weather: AQI unavailable error={:?}", error))
-                        }
-                    }
-                    match fetch_noaa_kp_with_retry(stack).await {
-                        Ok(kp) => {
-                            view.outdoor_kp_index = Some(kp);
-                            uart_println(format_args!("weather: Kp index={kp:.2}"));
-                        }
-                        Err(error) => {
-                            view.outdoor_kp_index = previous_kp;
-                            uart_println(format_args!("weather: Kp unavailable error={:?}", error))
-                        }
-                    }
-                    let pressure_points =
-                        view.pressure_history[..view.pressure_history_len as usize].to_vec();
-                    let cache = storage::CachedForecast::from_view(
-                        effective_unix,
-                        config.latitude,
-                        config.longitude,
-                        view,
-                        pressure_points,
-                    );
-                    match storage::save_forecast_cache(&cache) {
-                        Ok(()) => uart_println(format_args!(
-                            "storage: forecast cache saved at={}",
-                            cache.fetched_at_unix
-                        )),
-                        Err(error) => uart_println(format_args!(
-                            "storage: forecast cache save failed: {}",
-                            error.as_str()
-                        )),
-                    }
-                    FORECAST_VIEW.lock(|cell| cell.set(Some(view)));
-                    uart_println(format_args!(
-                        "weather: forecast updated hours={} days={} aqi={} kp={:?} attempt={}",
-                        view.hourly_len,
-                        view.daily_len,
-                        view.outdoor_aqi_eu
-                            .map(|value| value as u32)
-                            .unwrap_or(u32::MAX),
-                        view.outdoor_kp_index,
-                        attempt
-                    ));
-                    fetched = true;
-                    break;
-                }
-                Err(error) => uart_println(format_args!(
-                    "weather: fetch failed attempt={} error={:?}",
-                    attempt, error
-                )),
+        if now_unix().is_none() {
+            if let Some(unix) = sntp_sync(&stack).await {
+                TIME_SYNC.lock(|cell| {
+                    cell.set(Some(TimeSync {
+                        unix_seconds: unix,
+                        synced_at: Instant::now(),
+                    }))
+                });
             }
-            Timer::after(EmbassyDuration::from_secs(2)).await;
-        }
-        if !fetched {
-            uart_println(format_args!("weather: fetch failed after 3 attempts"));
         }
 
-        let delay_secs = if now_unix().is_some() && fetched {
-            3_600
-        } else {
-            30
+        let config = config_snapshot();
+        if let Some(age) = forecast_cache_age_secs() {
+            uart_println(format_args!("weather: cache age={age}s"));
+        }
+        uart_println(format_args!("weather: fetch start reason={reason}"));
+        WEATHER_REFRESHING.store(true, Ordering::Relaxed);
+
+        let fetched = fetch_forecast(stack, now_unix().unwrap_or(0), &config).await;
+        let snapshot = match fetched {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                WEATHER_REFRESHING.store(false, Ordering::Relaxed);
+                let retry = retry_delays[retry_index.min(retry_delays.len() - 1)];
+                retry_index += 1;
+                uart_println(format_args!(
+                    "weather: fetch err error={error:?} retry_in={retry}s"
+                ));
+                select(
+                    Timer::after(EmbassyDuration::from_secs(retry)),
+                    WEATHER_WAKE.wait(),
+                )
+                .await;
+                reason = "retry";
+                continue;
+            }
         };
+
+        let effective_unix = now_unix().unwrap_or(0);
+        let fetched_at = DateTime::<Utc>::from_timestamp(effective_unix as i64, 0)
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+        let previous_meta = FORECAST_VIEW
+            .lock(|cell| cell.get())
+            .map(|view| (view.outdoor_aqi_eu, view.outdoor_kp_index))
+            .unwrap_or((None, None));
+        let raw_outdoor = LAST_OUTDOOR_TEMP.lock(|cell| cell.get());
+        let outdoor_c = if config.outdoor_sensor_installed {
+            raw_outdoor
+        } else {
+            snapshot
+                .current_hour(fetched_at)
+                .and_then(|hour| hour.temperature_c)
+        };
+        let mut view = fill_forecast_view(
+            &snapshot,
+            fetched_at,
+            outdoor_c,
+            config.utc_offset_seconds,
+            config.outdoor_sensor_installed,
+        );
+        drop(snapshot);
+
+        // Свежий прогноз применяется сразу, не дожидаясь AQI и NOAA Kp.
+        FORECAST_VIEW.lock(|cell| cell.set(Some(view)));
+        persist_forecast_cache(&view, effective_unix, &config);
+        uart_println(format_args!(
+            "weather: fetch ok hours={} days={}",
+            view.hourly_len, view.daily_len
+        ));
+
+        match fetch_european_aqi_with_retry(stack, &config).await {
+            Ok(aqi) => {
+                view.outdoor_aqi_eu = Some(aqi);
+                uart_println(format_args!("weather: AQI european={aqi}"));
+            }
+            Err(error) => {
+                view.outdoor_aqi_eu = previous_meta.0;
+                uart_println(format_args!("weather: AQI unavailable error={:?}", error));
+            }
+        }
+        match fetch_noaa_kp_with_retry(stack).await {
+            Ok(kp) => {
+                view.outdoor_kp_index = Some(kp);
+                uart_println(format_args!("weather: Kp index={kp:.2}"));
+            }
+            Err(error) => {
+                view.outdoor_kp_index = previous_meta.1;
+                uart_println(format_args!("weather: Kp unavailable error={:?}", error));
+            }
+        }
+        FORECAST_VIEW.lock(|cell| cell.set(Some(view)));
+        persist_forecast_cache(&view, effective_unix, &config);
+        uart_println(format_args!(
+            "weather: forecast updated hours={} days={} aqi={} kp={:?}",
+            view.hourly_len,
+            view.daily_len,
+            view.outdoor_aqi_eu
+                .map(|value| value as u32)
+                .unwrap_or(u32::MAX),
+            view.outdoor_kp_index,
+        ));
+        WEATHER_REFRESHING.store(false, Ordering::Relaxed);
+        retry_index = 0;
         select(
-            Timer::after(EmbassyDuration::from_secs(delay_secs)),
+            Timer::after(EmbassyDuration::from_secs(3_600)),
             WEATHER_WAKE.wait(),
         )
         .await;
+        reason = "timer";
     }
 }
 
@@ -1857,66 +1886,6 @@ fn finalize_http_response(mut response: Vec<u8>) -> Result<Vec<u8>, &'static str
     Ok(response)
 }
 
-async fn fetch_http_body(
-    stack: Stack<'static>,
-    host: &str,
-    path: &str,
-    timeout_secs: u64,
-    initial_capacity: usize,
-    max_response_bytes: usize,
-) -> Result<Vec<u8>, &'static str> {
-    let addresses = stack
-        .dns_query(host, DnsQueryType::A)
-        .await
-        .map_err(|_| "dns query failed")?;
-    let ip = *addresses.first().ok_or("no dns address")?;
-
-    let response = {
-        let mut rx_buf = vec![0u8; 4096];
-        let mut tx_buf = vec![0u8; 1024];
-        let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        socket.set_timeout(Some(EmbassyDuration::from_secs(timeout_secs)));
-        socket
-            .connect(IpEndpoint::new(ip, 80))
-            .await
-            .map_err(|_| "tcp connect failed")?;
-
-        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-        tcp_write_all(&mut socket, request.as_bytes()).await?;
-        socket.flush().await.map_err(|_| "tcp flush failed")?;
-        Timer::after(EmbassyDuration::from_millis(10)).await;
-
-        let mut response = Vec::with_capacity(initial_capacity);
-        let mut chunk = [0u8; 1024];
-        let completed = with_timeout(EmbassyDuration::from_secs(timeout_secs), async {
-            loop {
-                match socket.read(&mut chunk).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        response.extend_from_slice(&chunk[..n]);
-                        if response.len() > max_response_bytes || response_complete(&response) {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-        .await;
-        socket.abort();
-        drop(socket);
-        if response.len() > max_response_bytes {
-            return Err("http response too large");
-        }
-        if completed.is_none() && response.is_empty() {
-            return Err("http timeout");
-        }
-        response
-    };
-
-    finalize_http_response(response)
-}
-
 struct EspRng;
 
 impl RngCore for EspRng {
@@ -2086,7 +2055,8 @@ async fn fetch_forecast(
         precipitation_probability_max,snowfall_sum,sunrise,sunset,uv_index_max",
         config.latitude, config.longitude, config.altitude_m
     );
-    let body = fetch_http_body(stack, "api.open-meteo.com", &url, 15, 16 * 1024, 48 * 1024).await?;
+    let body =
+        fetch_https_body(stack, "api.open-meteo.com", &url, 15, 16 * 1024, 48 * 1024).await?;
     let fetched_at = DateTime::<Utc>::from_timestamp(now_unix().unwrap_or(unix_seconds) as i64, 0)
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
     let parsed = parse_forecast(&body, fetched_at, "Open-Meteo");
@@ -2124,7 +2094,7 @@ async fn fetch_european_aqi(
         "/v1/air-quality?latitude={:.6}&longitude={:.6}&current=european_aqi",
         config.latitude, config.longitude
     );
-    let body = fetch_http_body(
+    let body = fetch_https_body(
         stack,
         "air-quality-api.open-meteo.com",
         &path,
@@ -2168,6 +2138,7 @@ fn fill_forecast_view(
 ) -> ForecastView {
     let mut view = ForecastView::default();
     let now_ts = now.timestamp();
+    view.fetched_at_unix = now_ts.max(0) as u64;
 
     if let Some(current) = snapshot
         .hourly
@@ -2359,6 +2330,27 @@ fn fill_forecast_view(
     view.pressure_history_len = count as u8;
 
     view
+}
+
+fn persist_forecast_cache(view: &ForecastView, fetched_at_unix: u64, config: &StationConfig) {
+    let pressure_points = view.pressure_history[..view.pressure_history_len as usize].to_vec();
+    let cache = storage::CachedForecast::from_view(
+        fetched_at_unix,
+        config.latitude,
+        config.longitude,
+        *view,
+        pressure_points,
+    );
+    match storage::save_forecast_cache(&cache) {
+        Ok(()) => uart_println(format_args!(
+            "storage: forecast cache saved at={}",
+            cache.fetched_at_unix
+        )),
+        Err(error) => uart_println(format_args!(
+            "storage: forecast cache save failed: {}",
+            error.as_str()
+        )),
+    }
 }
 
 fn seed_pressure_history(
@@ -2713,11 +2705,16 @@ async fn main(spawner: Spawner) -> ! {
         .as_ref()
         .and_then(|result| result.as_ref().ok())
         .map(|(pressure, _)| *pressure);
-    let startup_forecast = FORECAST_VIEW.lock(|cell| cell.get()).unwrap_or_default();
+    let startup_unix = now_unix();
+    let startup_stored_forecast = FORECAST_VIEW.lock(|cell| cell.get());
+    let startup_raw_forecast = startup_stored_forecast.unwrap_or_default();
+    let startup_expired = forecast_view_expired(&startup_raw_forecast, startup_unix);
     let startup_pressure_ref = if config.outdoor_sensor_installed {
         startup_outdoor
+    } else if startup_expired {
+        None
     } else {
-        startup_forecast.outdoor_current_temp_c
+        startup_raw_forecast.outdoor_current_temp_c
     };
     let startup_pressure = calibrated_pressure(&config, startup_pressure_raw, startup_pressure_ref);
 
@@ -2740,8 +2737,14 @@ async fn main(spawner: Spawner) -> ! {
         screen_title(ui.screen)
     ));
     let stored_forecast = FORECAST_VIEW.lock(|cell| cell.get());
-    let forecast_loaded = stored_forecast.is_some();
-    let forecast = stored_forecast.unwrap_or_default();
+    let forecast_expired =
+        forecast_view_expired(&stored_forecast.unwrap_or_default(), startup_unix);
+    let forecast_loaded = stored_forecast.is_some() && !forecast_expired;
+    let forecast = if forecast_expired {
+        ForecastView::default()
+    } else {
+        stored_forecast.unwrap_or_default()
+    };
     let startup_display_outdoor = effective_outdoor_c(&config, startup_outdoor, &forecast);
     display
         .render(
@@ -2760,6 +2763,7 @@ async fn main(spawner: Spawner) -> ! {
                 indoor_temp_history: &cached_indoor_history,
                 wifi_ip: None,
                 forecast_loaded,
+                weather_refreshing: WEATHER_REFRESHING.load(Ordering::Relaxed),
                 forecast: &forecast,
                 active_photo_slot: None,
                 photo_revision: 0,
@@ -3086,8 +3090,14 @@ async fn main(spawner: Spawner) -> ! {
                 uart_println(format_args!("display: render begin"));
             }
             let stored_forecast = FORECAST_VIEW.lock(|cell| cell.get());
-            let forecast_loaded = stored_forecast.is_some();
-            let forecast = stored_forecast.unwrap_or_default();
+            let forecast_expired =
+                forecast_view_expired(&stored_forecast.unwrap_or_default(), unix);
+            let forecast_loaded = stored_forecast.is_some() && !forecast_expired;
+            let forecast = if forecast_expired {
+                ForecastView::default()
+            } else {
+                stored_forecast.unwrap_or_default()
+            };
             let station_hpa = LAST_PRESSURE_HPA.lock(|cell| cell.get());
             seed_pressure_history(&mut pressure_history, &forecast, station_hpa);
             let raw_outdoor = LAST_OUTDOOR_TEMP.lock(|cell| cell.get());
@@ -3109,6 +3119,7 @@ async fn main(spawner: Spawner) -> ! {
                         indoor_temp_history: &indoor_temp_history,
                         wifi_ip: station_ip(stack),
                         forecast_loaded,
+                        weather_refreshing: WEATHER_REFRESHING.load(Ordering::Relaxed),
                         forecast: &forecast,
                         active_photo_slot: photo_slots.get(active_photo_idx).copied(),
                         photo_revision: last_photo_revision,
@@ -3130,7 +3141,14 @@ async fn main(spawner: Spawner) -> ! {
         if now >= next_animation {
             next_animation = now + EmbassyDuration::from_millis(70);
             if !audio::is_playing() {
-                let animation_forecast = FORECAST_VIEW.lock(|cell| cell.get()).unwrap_or_default();
+                let stored_animation_forecast =
+                    FORECAST_VIEW.lock(|cell| cell.get()).unwrap_or_default();
+                let animation_forecast =
+                    if forecast_view_expired(&stored_animation_forecast, now_unix()) {
+                        ForecastView::default()
+                    } else {
+                        stored_animation_forecast
+                    };
                 let animation_outdoor = effective_outdoor_c(
                     &live_config,
                     LAST_OUTDOOR_TEMP.lock(|cell| cell.get()),

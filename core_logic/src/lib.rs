@@ -38,6 +38,10 @@ pub mod ui_model;
 pub mod voice;
 
 pub const FORECAST_DAYS: usize = 7;
+/// После этого возраста прогноз помечается устаревшим (amber-индикатор).
+pub const FORECAST_STALE_AFTER_SECS: i64 = 4 * 60 * 60;
+/// После этого возраста прогноз скрывается со всех экранов.
+pub const FORECAST_EXPIRE_AFTER_SECS: i64 = 12 * 60 * 60;
 pub const HOLIDAY_FIRST_YEAR: i32 = 2026;
 pub const HOLIDAY_LAST_YEAR: i32 = 2099;
 
@@ -47,7 +51,7 @@ pub struct OutdoorReading {
     pub sampled_at: DateTime<Utc>,
 }
 
-/// Current outdoor temperature taken from the nearest hourly forecast slot.
+/// Current outdoor temperature taken from the active hourly forecast slot.
 ///
 /// Used when the wired DS18B20 probe is still indoors
 /// (`StationConfig::outdoor_sensor_installed == false`).
@@ -55,17 +59,15 @@ pub fn outdoor_from_forecast(
     forecast: Option<&ForecastSnapshot>,
     now: DateTime<Utc>,
 ) -> Option<OutdoorReading> {
-    let forecast = forecast?;
-    forecast
-        .hourly
-        .iter()
-        .filter_map(|hour| hour.temperature_c.map(|temperature| (hour.at, temperature)))
-        .filter(|(_, temperature)| temperature.is_finite() && (-55.0..=125.0).contains(temperature))
-        .min_by_key(|(at, _)| (*at - now).num_seconds().unsigned_abs())
-        .map(|(sampled_at, temperature_c)| OutdoorReading {
-            temperature_c,
-            sampled_at,
-        })
+    let hour = forecast?.current_hour(now)?;
+    let temperature_c = hour.temperature_c?;
+    if !temperature_c.is_finite() || !(-55.0..=125.0).contains(&temperature_c) {
+        return None;
+    }
+    Some(OutdoorReading {
+        temperature_c,
+        sampled_at: hour.at,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -205,12 +207,30 @@ impl ForecastSnapshot {
         Ok(())
     }
 
+    /// Активный часовой слот: строго `at <= now < at + 1 час`.
+    pub fn current_hour(&self, now: DateTime<Utc>) -> Option<&HourlyForecast> {
+        self.hourly
+            .iter()
+            .find(|hour| hour.at <= now && now < hour.at + Duration::hours(1))
+    }
+
     pub fn freshness(&self, now: DateTime<Utc>, max_age: Duration) -> ForecastFreshness {
+        self.freshness_with_expiry(now, max_age, Duration::seconds(FORECAST_EXPIRE_AFTER_SECS))
+    }
+
+    pub fn freshness_with_expiry(
+        &self,
+        now: DateTime<Utc>,
+        max_age: Duration,
+        expire_after: Duration,
+    ) -> ForecastFreshness {
         if self.fetched_at > now {
             return ForecastFreshness::ClockSkew;
         }
         let age = now - self.fetched_at;
-        if now < self.valid_from || now >= self.valid_until {
+        if age > expire_after {
+            ForecastFreshness::Expired { age }
+        } else if now < self.valid_from || now >= self.valid_until {
             ForecastFreshness::OutsideValidity { age }
         } else if age <= max_age {
             ForecastFreshness::Fresh { age }
@@ -225,6 +245,7 @@ pub enum ForecastFreshness {
     Fresh { age: Duration },
     Stale { age: Duration },
     OutsideValidity { age: Duration },
+    Expired { age: Duration },
     ClockSkew,
     Missing,
 }
@@ -399,12 +420,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn outdoor_from_forecast_picks_nearest_hour() {
+    fn outdoor_from_forecast_uses_only_the_active_hour() {
         let now = "2026-01-01T10:40:00Z".parse().unwrap();
-        let forecast = sample_forecast(now);
+        let mut forecast = sample_forecast(now);
+        assert!(outdoor_from_forecast(Some(&forecast), now).is_none());
+        let active = now - Duration::minutes(40);
+        forecast.hourly[0].at = active;
         let reading = outdoor_from_forecast(Some(&forecast), now).unwrap();
-        assert_eq!(reading.sampled_at, forecast.hourly[0].at);
+        assert_eq!(reading.sampled_at, active);
         assert_eq!(reading.temperature_c, -10.0);
+    }
+
+    #[test]
+    fn forecast_expires_after_twelve_hours() {
+        let fetched = "2026-01-01T00:00:00Z".parse().unwrap();
+        let forecast = sample_forecast(fetched);
+        let stale = forecast.freshness(fetched + Duration::hours(8), Duration::hours(4));
+        assert!(matches!(stale, ForecastFreshness::Stale { .. }));
+        assert!(stale.usable_offline());
+        let expired = forecast.freshness(fetched + Duration::hours(13), Duration::hours(4));
+        assert!(matches!(expired, ForecastFreshness::Expired { .. }));
+        assert!(!expired.usable_offline());
     }
 
     #[test]

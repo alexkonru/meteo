@@ -37,7 +37,7 @@ const DEFAULT_LATITUDE: f64 = 58.0105;
 const DEFAULT_LONGITUDE: f64 = 56.2502;
 const DEFAULT_ALTITUDE_M: f32 = 120.0;
 const DEFAULT_UTC_OFFSET_SECONDS: i32 = 18_000;
-const FORECAST_MAX_AGE_HOURS: i64 = 3;
+const FORECAST_MAX_AGE_HOURS: i64 = 4;
 
 fn main() {
     if let Err(error) = run() {
@@ -328,11 +328,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             pressure_unit: sc_val.pressure_unit,
             detailed: sc_val.detailed_temp,
         };
+        let effective_forecast = forecast_for_freshness(forecast_clone.as_ref(), freshness_val);
         let (outdoor_cal, indoor_cal) = calibrate_readings(
             &sc_val,
             raw_outdoor_val,
             raw_indoor_val,
-            forecast_clone.as_ref(),
+            effective_forecast,
             now_val,
         );
         let input = ReportInput {
@@ -340,7 +341,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             connected: connected_val,
             outdoor: outdoor_cal.as_ref(),
             indoor: indoor_cal.as_ref(),
-            forecast: forecast_clone.as_ref(),
+            forecast: effective_forecast,
             freshness: freshness_val,
             holidays: &holidays_val,
             baro_trend: baro_trend_val,
@@ -383,6 +384,17 @@ struct LiveSensors {
 
 fn lock_live(live: &Arc<Mutex<LiveSensors>>) -> MutexGuard<'_, LiveSensors> {
     live.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn forecast_for_freshness(
+    forecast: Option<&ForecastSnapshot>,
+    freshness: ForecastFreshness,
+) -> Option<&ForecastSnapshot> {
+    if matches!(freshness, ForecastFreshness::Expired { .. }) {
+        None
+    } else {
+        forecast
+    }
 }
 
 /// Пересобирает историю давления из прогноза, сохраняя реальные сэмплы,
@@ -528,6 +540,7 @@ fn build_ui_state(
     port: u16,
     ip_or_host: &str,
 ) -> StationUiState {
+    let forecast = forecast_for_freshness(forecast, freshness);
     let (outdoor, indoor) =
         calibrate_readings(station_config, *raw_outdoor, *raw_indoor, forecast, now);
 
@@ -811,7 +824,10 @@ fn handle_request(
             // serial-потока при этом сохраняются.
             {
                 let mut live = lock_live(&st.live);
-                rebuild_history(&mut live, (*st.forecast.borrow()).as_ref(), now);
+                let forecast_ref = st.forecast.borrow();
+                let effective_forecast =
+                    forecast_for_freshness(forecast_ref.as_ref(), st.freshness);
+                rebuild_history(&mut live, effective_forecast, now);
                 let updated = build_ui_state(
                     &st.station_config.borrow(),
                     &live.history,
@@ -1070,11 +1086,12 @@ fn current_summary_audio(state: &Rc<RefCell<ServerState>>) -> Result<SummaryAudi
         pressure_unit: sc_val.pressure_unit,
         detailed: sc_val.detailed_temp,
     };
+    let effective_forecast = forecast_for_freshness(forecast_clone.as_ref(), freshness_val);
     let (outdoor_cal, indoor_cal) = calibrate_readings(
         &sc_val,
         raw_outdoor_val,
         raw_indoor_val,
-        forecast_clone.as_ref(),
+        effective_forecast,
         now_val,
     );
     let input = ReportInput {
@@ -1082,7 +1099,7 @@ fn current_summary_audio(state: &Rc<RefCell<ServerState>>) -> Result<SummaryAudi
         connected: connected_val,
         outdoor: outdoor_cal.as_ref(),
         indoor: indoor_cal.as_ref(),
-        forecast: forecast_clone.as_ref(),
+        forecast: effective_forecast,
         freshness: freshness_val,
         holidays: &holidays_val,
         baro_trend: baro_trend_val,
@@ -2262,6 +2279,8 @@ header h1 { font-size: 1.15rem; color: #E2E8F0; margin: 0; flex: 1; }
 .btn-preview { background: #1E293B; color: #E2E8F0; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
 .btn-preview:hover { background: #334155; }
 .hint { font-size: 10px; color: #94A3B8; margin-top: 2px; line-height: 1.35; }
+.result { padding: 6px 8px; border-bottom: 1px solid #334155; font-size: 12px; cursor: pointer; }
+.result:hover { background: #1E293B; }
 #sec-screens .group label { white-space: nowrap; }
 .ok { color: #10B981; font-size: 12px; margin-top: 6px; display: none; }
 .err { color: #F43F5E; font-size: 12px; margin-top: 6px; display: none; }
@@ -2313,16 +2332,24 @@ header h1 { font-size: 1.15rem; color: #E2E8F0; margin: 0; flex: 1; }
 <div class="section" id="sec-location">
 <div class="section-title">Местоположение и время</div>
 <div class="section-note">Отсюда станция берёт прогноз и локальное время.</div>
-<div class="group row2">
-<div>
+<div class="group">
 <label>Город</label>
-<input type="text" id="f-name" placeholder="Пермь" required>
-<div class="hint">Название в статус-баре экрана и в голосовых подсказках.</div>
+<div style="display:flex;gap:8px;align-items:stretch;">
+<input type="text" id="f-name" placeholder="Пермь" required style="flex:1;min-width:0;">
+<button type="button" class="btn-gps" id="btn-search">Найти</button>
 </div>
+<div id="search-results"></div>
+<div class="hint">Название в статус-баре и голосовых подсказках. «Найти» подставит координаты, высоту и часовой пояс.</div>
+</div>
+<div class="group row2">
 <div>
 <label>Часовой пояс (UTC, сек)</label>
 <input type="number" id="f-utc" value="18000" min="-43200" max="43200">
 <div class="hint">Смещение локального времени от UTC в секундах: Пермь (UTC+5) = 18000. Влияет на часы, дату и почасовой прогноз.</div>
+</div>
+<div style="flex:1; display:flex; flex-direction:column; justify-content:flex-end;">
+<button type="button" class="btn-gps" id="btn-gps"><svg class="gps-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0"/><circle cx="12" cy="10" r="3"/></svg> GPS со смартфона</button>
+<div class="hint">Подставит координаты телефона; браузер спросит разрешение (работает по localhost/HTTPS).</div>
 </div>
 </div>
 <div class="group row2">
@@ -2337,24 +2364,10 @@ header h1 { font-size: 1.15rem; color: #E2E8F0; margin: 0; flex: 1; }
 <div class="hint">Точка, для которой метеосервер отдаёт прогноз.</div>
 </div>
 </div>
-<div class="group row2">
-<div>
+<div class="group">
 <label>Высота, м</label>
 <input type="number" id="f-alt" value="120" min="-500" max="9000">
 <div class="hint">Высота станции над уровнем моря; нужна для приведения давления к морю (QNH).</div>
-</div>
-<div style="flex:1; display:flex; flex-direction:column; justify-content:flex-end;">
-<button type="button" class="btn-gps" id="btn-gps"><svg class="gps-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0"/><circle cx="12" cy="10" r="3"/></svg> GPS со смартфона</button>
-<div class="hint">Подставит координаты телефона; браузер спросит разрешение (работает по localhost/HTTPS).</div>
-</div>
-</div>
-<div class="group">
-<label>Поиск населённого пункта</label>
-<div style="display:grid;gap:4px;">
-<input type="text" id="f-search" placeholder="Введите город…">
-<button type="button" class="btn-gps" id="btn-search">Найти</button>
-<div class="hint">Введите название и нажмите «Найти» — справочник метеосервера подставит город, координаты и высоту.</div>
-</div>
 </div>
 </div>
 
@@ -2850,20 +2863,51 @@ document.getElementById('btn-gps').addEventListener('click', async ()=>{
     if(pos.coords.altitude != null) document.getElementById('f-alt').value = Math.round(pos.coords.altitude);
   }catch(e){ alert('GPS недоступен: '+e.message); }
 });
+function utcOffsetForTimezone(tz){
+  if(!tz) return null;
+  try{
+    const parts = new Intl.DateTimeFormat('en-US',{timeZone:tz,timeZoneName:'longOffset'}).formatToParts(new Date());
+    const z = (parts.find(p=>p.type==='timeZoneName')||{}).value||'';
+    const m = z.match(/GMT([+-])(\d{2}):(\d{2})/);
+    if(!m) return z==='GMT' ? 0 : null;
+    return (m[1]==='-'?-1:1)*(parseInt(m[2],10)*3600+parseInt(m[3],10)*60);
+  }catch(e){ return null; }
+}
 document.getElementById('btn-search').addEventListener('click', async ()=>{
-  const name = document.getElementById('f-search').value.trim();
-  if(!name) return;
+  const input = document.getElementById('f-name');
+  const box = document.getElementById('search-results');
+  const name = input.value.trim();
+  box.innerHTML = '';
+  if(!name){ box.innerHTML = '<div class="hint">Введите город</div>'; input.focus(); return; }
+  box.innerHTML = '<div class="hint">Поиск…</div>';
   try{
     const r = await fetch('/api/geocode?name='+encodeURIComponent(name));
+    if(!r.ok) throw new Error('HTTP '+r.status);
     const j = await r.json();
-    const loc = (j.results||[])[0];
-    if(!loc){ alert('Город не найден'); return; }
-    document.getElementById('f-name').value = loc.name;
-    document.getElementById('f-lat').value = loc.latitude.toFixed(4);
-    document.getElementById('f-lon').value = loc.longitude.toFixed(4);
-    if(loc.elevation != null) document.getElementById('f-alt').value = Math.round(loc.elevation);
-  }catch(e){ alert('Ошибка поиска: '+e.message); }
+    const results = j.results||[];
+    box.innerHTML = '';
+    if(!results.length){ box.innerHTML = '<div class="hint">Не найдено</div>'; return; }
+    results.forEach(loc=>{
+      const d = document.createElement('div');
+      d.className = 'result';
+      d.textContent = loc.name + (loc.admin1?', '+loc.admin1:'') + (loc.country?', '+loc.country:'');
+      d.onclick = ()=>{
+        input.value = loc.name;
+        document.getElementById('f-lat').value = loc.latitude.toFixed(4);
+        document.getElementById('f-lon').value = loc.longitude.toFixed(4);
+        if(loc.elevation != null) document.getElementById('f-alt').value = Math.round(loc.elevation);
+        const offset = utcOffsetForTimezone(loc.timezone);
+        if(offset != null) document.getElementById('f-utc').value = offset;
+        box.innerHTML = '';
+        markUnsaved();
+      };
+      box.appendChild(d);
+    });
+  }catch(e){
+    box.innerHTML = '<div class="hint">Ошибка сети — повторите поиск</div>';
+  }
 });
+document.getElementById('f-name').addEventListener('keydown', (e)=>{ if(e.key==='Enter'){ e.preventDefault(); document.getElementById('btn-search').click(); } });
 document.getElementById('cfg').addEventListener('submit', async (e)=>{
   e.preventDefault();
   const num = (id, def)=>{ const v = parseFloat(document.getElementById(id).value); return Number.isFinite(v)? v: def; };

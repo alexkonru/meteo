@@ -130,7 +130,9 @@ impl DashboardView {
 
         let forecast_stale = matches!(
             input.freshness,
-            ForecastFreshness::Stale { .. } | ForecastFreshness::OutsideValidity { .. }
+            ForecastFreshness::Stale { .. }
+                | ForecastFreshness::OutsideValidity { .. }
+                | ForecastFreshness::Expired { .. }
         );
 
         let baro_trend = input.baro_trend.map(|t| match t {
@@ -901,6 +903,17 @@ impl StationUiState {
         ip_or_host: &str,
         port: u16,
     ) -> Self {
+        let expired = matches!(input.freshness, ForecastFreshness::Expired { .. });
+        let effective_input = ReportInput {
+            outdoor: if expired && !config.outdoor_sensor_installed {
+                None
+            } else {
+                input.outdoor
+            },
+            forecast: if expired { None } else { input.forecast },
+            ..*input
+        };
+        let input = &effective_input;
         let status_bar = StatusBarView {
             mode: station_mode(input.connected, input.freshness),
             time_synced: true,
@@ -1725,11 +1738,12 @@ mod tests {
             .iter()
             .find(|card| card.kind == InsightKind::Ski)
             .expect("thick snow card");
-        assert_eq!(ski.grade.as_deref(), Some("Отлично"));
+        assert_eq!(ski.grade.as_deref(), Some("Хорошо"));
+        assert_eq!(ski.text, "снег 18 см, плотный");
     }
 
     #[test]
-    fn insights_cold_season_without_snow_shows_road_conditions() {
+    fn insights_cold_season_without_snow_shows_cold_asphalt() {
         let forecast = some_forecast_with(now(), 0.0, -3.0);
         let input = ReportInput {
             now: now(),
@@ -1752,7 +1766,8 @@ mod tests {
             .iter()
             .find(|card| card.title == "Дороги")
             .expect("roads card");
-        assert_eq!(road.grade.as_deref(), Some("Гололедица"));
+        assert_eq!(road.grade.as_deref(), Some("Норма"));
+        assert_eq!(road.text, "сухо, холодный асфальт");
         let bike = view
             .cards
             .iter()
@@ -1760,7 +1775,7 @@ mod tests {
             .expect("cold no-snow bike card");
         assert_eq!(bike.title, "Велосипед");
         assert_eq!(bike.grade.as_deref(), Some("Плохо"));
-        assert_eq!(bike.text, "холодно, снега нет");
+        assert!(!bike.text.contains("снега нет"));
     }
 
     fn some_forecast_with(base: DateTime<Utc>, snow_depth: f32, temp: f32) -> ForecastSnapshot {
@@ -1876,7 +1891,7 @@ mod tests {
             .find(|card| card.kind == InsightKind::Bike)
             .expect("warm bike card");
         assert_eq!(bike.title, "Велосипед");
-        assert_eq!(bike.grade.as_deref(), Some("Отлично"));
+        assert_eq!(bike.grade.as_deref(), Some("Хорошо"));
     }
 
     #[test]

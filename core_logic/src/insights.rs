@@ -7,6 +7,8 @@ use crate::{ForecastSnapshot, HourlyForecast};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+const TEXT_LIMIT: usize = 26;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InsightCard {
     pub kind: InsightKind,
@@ -44,11 +46,13 @@ pub struct InsightInput<'a> {
     pub current_precipitation_mm: Option<f32>,
     pub snow_depth_cm: Option<f32>,
     pub fresh_snow_cm: Option<f32>,
+    pub visibility_km: Option<f32>,
     pub uv_index: Option<f32>,
     pub road_min_temp_c: Option<f32>,
     pub road_max_temp_c: Option<f32>,
     pub road_precipitation_mm: Option<f32>,
     pub kp_index: Option<f32>,
+    pub is_night: Option<bool>,
     pub holiday_text: Option<&'a str>,
 }
 
@@ -100,6 +104,13 @@ impl InsightsScreenView {
             (None, Some(hour)) => Some(hour),
             (None, None) => None,
         };
+        let is_night = match (
+            today_day.and_then(|d| d.sunrise),
+            today_day.and_then(|d| d.sunset),
+        ) {
+            (Some(sunrise), Some(sunset)) => Some(now < sunrise || now >= sunset),
+            _ => None,
+        };
 
         let insight_input = InsightInput {
             detailed_temp: config.detailed_temp,
@@ -111,11 +122,13 @@ impl InsightsScreenView {
             current_precipitation_mm: current.and_then(|h| h.precipitation_mm),
             snow_depth_cm: current.and_then(|h| h.snow_depth_cm),
             fresh_snow_cm,
+            visibility_km: current.and_then(|h| h.visibility_m.map(|v| v / 1000.0)),
             uv_index: current.and_then(|h| h.uv_index),
             road_min_temp_c: today_day.and_then(|d| d.temperature_min_c),
             road_max_temp_c: today_day.and_then(|d| d.temperature_max_c),
             road_precipitation_mm: today_day.and_then(|d| d.precipitation_sum_mm),
             kp_index: input.forecast.and_then(|forecast| forecast.kp_index),
+            is_night,
             holiday_text: holiday_text.as_deref(),
         };
         let cards = build_insight_cards(&insight_input);
@@ -128,210 +141,55 @@ impl InsightsScreenView {
 }
 
 pub fn build_insight_cards(input: &InsightInput<'_>) -> [InsightCard; 6] {
-    let temp_text = fmt_temp_pref(input.temperature_c, input.detailed_temp);
-    let wind_text = wind_phrase(input.wind_ms, input.gust_ms);
-
-    let walk_grade = match input.feels_like_c {
-        None => "Нет данных",
-        Some(feels) => {
-            if input
-                .precipitation_probability_pct
-                .is_some_and(|p| p >= 70.0)
-                || input.wind_ms.is_some_and(|w| w >= 9.0)
-            {
-                "Плохо"
-            } else if input
-                .precipitation_probability_pct
-                .is_some_and(|p| p >= 40.0)
-                || feels < 0.0
-            {
-                "Средне"
-            } else {
-                temperature_grade(Some(feels))
-            }
-        }
-    };
-
-    let run_grade = match input.feels_like_c {
-        None => "Нет данных",
-        Some(feels) => {
-            if input
-                .precipitation_probability_pct
-                .is_some_and(|p| p >= 60.0)
-                || input.wind_ms.is_some_and(|w| w >= 7.0)
-                || input.snow_depth_cm.is_some_and(|s| s >= 5.0)
-            {
-                "Плохо"
-            } else if !(-10.0..=28.0).contains(&feels) {
-                "Средне"
-            } else {
-                "Хорошо"
-            }
-        }
-    };
-    let prob_text = match input.precipitation_probability_pct {
-        Some(prob) => format!("{}%", prob.round() as i32),
-        None => "—".to_owned(),
-    };
-    let run_text = format!(
-        "{}, осадки {}",
-        fmt_temp_pref(input.feels_like_c, input.detailed_temp),
-        prob_text
-    );
-
-    let (season_kind, season_title, season_grade, season_text) = match input.snow_depth_cm {
-        None => (
-            InsightKind::Ski,
-            "Лыжи",
-            "Нет данных",
-            "покров —".to_owned(),
-        ),
-        Some(snow) if snow >= 1.0 => {
-            let cold = input.temperature_c.is_some_and(|t| t <= 0.0);
-            let fresh = input
-                .fresh_snow_cm
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.0)
-                .max(0.0);
-            let wind_ms = input.wind_ms.filter(|v| v.is_finite());
-            let gust_ms = input.gust_ms.filter(|v| v.is_finite());
-            let windy = wind_ms.is_some_and(|w| w >= 6.0) || gust_ms.is_some_and(|g| g >= 10.0);
-            let strong_wind =
-                wind_ms.is_some_and(|w| w >= 9.0) || gust_ms.is_some_and(|g| g >= 14.0);
-            let fresh_bonus = cold && fresh >= 3.0;
-
-            let grade = if strong_wind {
-                if cold && snow >= 10.0 {
-                    "Средне"
-                } else {
-                    "Плохо"
-                }
-            } else if cold && snow >= 15.0 {
-                if windy && !fresh_bonus {
-                    "Хорошо"
-                } else {
-                    "Отлично"
-                }
-            } else if cold && snow >= 5.0 && fresh_bonus && !windy {
-                "Хорошо"
-            } else {
-                "Средне"
-            };
-
-            let mut text = format!("покров {} см", fmt_cm(snow));
-            if fresh >= 0.1 {
-                text.push_str(&format!(", свеж. {} см", fmt_cm(fresh)));
-            }
-            if windy {
-                let wind = wind_ms.or(gust_ms).unwrap_or(0.0);
-                text.push_str(&format!(", ветер {} м/с", fmt_cm(wind)));
-            }
-            (InsightKind::Ski, "Лыжи", grade, text)
-        }
-        Some(_) => match input.temperature_c {
-            Some(temp) if temp < 5.0 => (
-                InsightKind::Bike,
-                "Велосипед",
-                "Плохо",
-                "холодно, снега нет".to_owned(),
-            ),
-            None => (
-                InsightKind::Bike,
-                "Велосипед",
-                "Нет данных",
-                "нет данных".to_owned(),
-            ),
-            Some(_) => {
-                let bike_grade = if input.current_precipitation_mm.is_some_and(|p| p >= 0.1)
-                    || input
-                        .precipitation_probability_pct
-                        .is_some_and(|p| p >= 60.0)
-                    || input.wind_ms.is_some_and(|w| w >= 10.0)
-                    || input.gust_ms.is_some_and(|g| g >= 12.0)
-                {
-                    "Плохо"
-                } else {
-                    temperature_grade(input.feels_like_c)
-                };
-                (
-                    InsightKind::Bike,
-                    "Велосипед",
-                    bike_grade,
-                    format!("{}, {}", temp_text, wind_text),
-                )
-            }
-        },
-    };
-
-    let (road_grade, road_text) = match (input.road_min_temp_c, input.road_max_temp_c) {
-        (Some(min), Some(max)) => {
-            if min < 0.0 && (max >= -1.0 || input.road_precipitation_mm.is_some_and(|p| p >= 0.1)) {
-                ("Гололедица", "переход 0°, скользко")
-            } else if min <= -5.0 {
-                ("Морозно", "сухое промёрзшее")
-            } else {
-                ("Влажно", "мокрое, без гололёда")
-            }
-        }
-        _ => ("Нет данных", "нет данных о погоде"),
-    };
-
-    let (magnet_grade, magnet_text) = match input.kp_index {
-        None => ("Нет данных", "Kp —".to_owned()),
-        Some(kp) => {
-            let grade = if kp < 4.0 {
-                "Спокойное"
-            } else if kp < 5.0 {
-                "Неспокойно"
-            } else {
-                "Буря"
-            };
-            (grade, format!("Kp {kp:.1}"))
-        }
-    };
+    let walk = evaluate_walk(input);
+    let run = evaluate_run(input);
+    let season = evaluate_season(input);
+    let roads = evaluate_roads(input);
+    let magnet = evaluate_kp(input);
 
     let (last_kind, last_title, last_grade, last_text) = if let Some(text) = input.holiday_text {
-        (InsightKind::Holiday, "Праздник", None, text.to_owned())
+        (
+            InsightKind::Holiday,
+            "Праздник",
+            None,
+            truncate_chars(text, TEXT_LIMIT),
+        )
     } else {
-        let grade = match input.uv_index {
-            None => "Нет данных",
-            Some(uv) if uv < 3.0 => "Хорошо",
-            Some(uv) if uv < 6.0 => "Средне",
-            Some(_) => "Плохо",
-        };
-        let text = match input.uv_index {
-            None => "нет данных".to_owned(),
-            Some(uv) => format!("{} — {}", fmt_uv(uv), uv_phrase(Some(uv))),
-        };
+        let (grade, text) = evaluate_uv(input);
         (InsightKind::Uv, "УФ-индекс", Some(grade), text)
     };
 
     [
-        card(
-            InsightKind::Walk,
-            "Прогулка",
-            Some(walk_grade),
-            format!("{}, {}", temp_text, wind_text),
-        ),
-        card(InsightKind::Run, "Бег", Some(run_grade), run_text),
         InsightCard {
-            kind: season_kind,
-            title: season_title.to_owned(),
-            grade: Some(season_grade.to_owned()),
-            text: season_text,
+            kind: InsightKind::Walk,
+            title: "Прогулка".to_owned(),
+            grade: Some(walk.grade.to_owned()),
+            text: clean_text(walk.text),
         },
-        card(
-            InsightKind::Roads,
-            "Дороги",
-            Some(road_grade),
-            road_text.to_owned(),
-        ),
-        card(
-            InsightKind::Magnet,
-            "Маг. поле",
-            Some(magnet_grade),
-            magnet_text,
-        ),
+        InsightCard {
+            kind: InsightKind::Run,
+            title: "Бег".to_owned(),
+            grade: Some(run.grade.to_owned()),
+            text: clean_text(run.text),
+        },
+        InsightCard {
+            kind: season.kind,
+            title: season.title.to_owned(),
+            grade: Some(season.grade.to_owned()),
+            text: clean_text(season.text),
+        },
+        InsightCard {
+            kind: InsightKind::Roads,
+            title: "Дороги".to_owned(),
+            grade: Some(roads.grade.to_owned()),
+            text: clean_text(roads.text),
+        },
+        InsightCard {
+            kind: InsightKind::Magnet,
+            title: "Маг. поле".to_owned(),
+            grade: Some(magnet.grade.to_owned()),
+            text: clean_text(magnet.text),
+        },
         InsightCard {
             kind: last_kind,
             title: last_title.to_owned(),
@@ -341,25 +199,536 @@ pub fn build_insight_cards(input: &InsightInput<'_>) -> [InsightCard; 6] {
     ]
 }
 
-fn card(
+struct SeasonResult {
     kind: InsightKind,
     title: &'static str,
-    grade: Option<&'static str>,
+    grade: &'static str,
     text: String,
-) -> InsightCard {
-    InsightCard {
-        kind,
-        title: title.to_owned(),
-        grade: grade.map(ToOwned::to_owned),
+}
+
+struct Evaluation {
+    grade: &'static str,
+    text: String,
+}
+
+fn evaluate_walk(input: &InsightInput<'_>) -> Evaluation {
+    let Some(feels) = effective_temp(input) else {
+        return Evaluation {
+            grade: "Нет данных",
+            text: "нет данных".to_owned(),
+        };
+    };
+    let wind = finite(input.wind_ms).unwrap_or(0.0);
+    let gust = finite(input.gust_ms).unwrap_or(0.0);
+    let precip = finite(input.current_precipitation_mm).unwrap_or(0.0);
+    let prob = finite(input.precipitation_probability_pct).unwrap_or(0.0);
+    let visibility = finite(input.visibility_km);
+
+    let grade = if feels <= -25.0
+        || feels >= 36.0
+        || wind >= 12.0
+        || gust >= 18.0
+        || precip >= 5.0
+        || visibility.is_some_and(|v| v < 0.2)
+    {
+        "Опасно"
+    } else if feels <= -15.0
+        || feels >= 32.0
+        || wind >= 9.0
+        || gust >= 14.0
+        || precip >= 1.0
+        || prob >= 70.0
+        || visibility.is_some_and(|v| v < 1.0)
+        || finite(input.snow_depth_cm).is_some_and(|s| s >= 20.0)
+    {
+        "Плохо"
+    } else if feels <= -5.0
+        || feels >= 28.0
+        || wind >= 6.0
+        || gust >= 10.0
+        || precip >= 0.2
+        || prob >= 40.0
+        || visibility.is_some_and(|v| v < 3.0)
+    {
+        "Средне"
+    } else if (18.0..=26.0).contains(&feels)
+        && wind < 4.0
+        && gust < 8.0
+        && precip < 0.1
+        && prob < 20.0
+        && visibility.is_none_or(|v| v >= 5.0)
+    {
+        "Отлично"
+    } else if (10.0..=28.0).contains(&feels) {
+        "Хорошо"
+    } else {
+        "Средне"
+    };
+
+    Evaluation {
+        grade,
+        text: walk_text(input, feels, visibility, wind, gust, precip, prob),
+    }
+}
+
+fn evaluate_run(input: &InsightInput<'_>) -> Evaluation {
+    let Some(feels) = effective_temp(input) else {
+        return Evaluation {
+            grade: "Нет данных",
+            text: "нет данных".to_owned(),
+        };
+    };
+    let wind = finite(input.wind_ms).unwrap_or(0.0);
+    let gust = finite(input.gust_ms).unwrap_or(0.0);
+    let precip = finite(input.current_precipitation_mm).unwrap_or(0.0);
+    let prob = finite(input.precipitation_probability_pct).unwrap_or(0.0);
+    let visibility = finite(input.visibility_km);
+    let snow = finite(input.snow_depth_cm).unwrap_or(0.0);
+
+    let grade = if feels <= -20.0
+        || feels >= 35.0
+        || wind >= 12.0
+        || gust >= 18.0
+        || precip >= 3.0
+        || visibility.is_some_and(|v| v < 0.2)
+    {
+        "Опасно"
+    } else if feels <= -10.0
+        || feels >= 30.0
+        || wind >= 9.0
+        || gust >= 14.0
+        || precip >= 1.0
+        || prob >= 65.0
+        || snow >= 10.0
+        || visibility.is_some_and(|v| v < 1.0)
+    {
+        "Плохо"
+    } else if feels <= 0.0
+        || feels >= 28.0
+        || wind >= 6.0
+        || gust >= 10.0
+        || precip >= 0.2
+        || prob >= 40.0
+        || snow >= 3.0
+        || visibility.is_some_and(|v| v < 3.0)
+    {
+        "Средне"
+    } else if (12.0..=20.0).contains(&feels)
+        && wind < 4.0
+        && gust < 8.0
+        && precip < 0.1
+        && prob < 20.0
+        && snow < 1.0
+        && visibility.is_none_or(|v| v >= 5.0)
+    {
+        "Отлично"
+    } else if (8.0..=24.0).contains(&feels) {
+        "Хорошо"
+    } else {
+        "Средне"
+    };
+
+    Evaluation {
+        grade,
+        text: sport_text(input, feels, visibility, wind, gust, precip, prob, false),
+    }
+}
+
+fn evaluate_season(input: &InsightInput<'_>) -> SeasonResult {
+    let snow = finite(input.snow_depth_cm);
+    match snow {
+        Some(depth) if depth >= 1.0 => evaluate_ski(input, depth),
+        _ => evaluate_bike(input),
+    }
+}
+
+fn evaluate_ski(input: &InsightInput<'_>, snow: f32) -> SeasonResult {
+    let Some(feels) = effective_temp(input) else {
+        return SeasonResult {
+            kind: InsightKind::Ski,
+            title: "Лыжи",
+            grade: "Нет данных",
+            text: "покров —".to_owned(),
+        };
+    };
+    let temp = finite(input.temperature_c).or(Some(feels));
+    let wind = finite(input.wind_ms).unwrap_or(0.0);
+    let gust = finite(input.gust_ms).unwrap_or(0.0);
+    let fresh = finite(input.fresh_snow_cm).unwrap_or(0.0).max(0.0);
+    let visibility = finite(input.visibility_km);
+    let cold = temp.is_some_and(|t| t <= 0.0);
+
+    let strong_wind = wind >= 6.0 || gust >= 10.0;
+    let dangerous_wind = wind >= 12.0 || gust >= 18.0;
+
+    let (grade, text) = if dangerous_wind {
+        ("Опасно", "метель, сильный ветер".to_owned())
+    } else if feels <= -25.0 || visibility.is_some_and(|v| v < 0.2) {
+        (
+            "Опасно",
+            if feels <= -25.0 {
+                temp_cause(input, Some("мороз"))
+            } else {
+                "туман, видимость <0.2 км".to_owned()
+            },
+        )
+    } else if feels <= -20.0 {
+        ("Плохо", temp_cause(input, Some("мороз")))
+    } else if temp.is_some_and(|t| t > 1.0) {
+        ("Плохо", "мокрый снег".to_owned())
+    } else if strong_wind {
+        ("Плохо", wind_cause(input))
+    } else if visibility.is_some_and(|v| v < 1.0) {
+        ("Плохо", "туман, видимость <1 км".to_owned())
+    } else if temp.is_some_and(|t| t > 0.0) {
+        ("Средне", "снег подтаивает".to_owned())
+    } else if visibility.is_some_and(|v| v < 3.0) {
+        ("Средне", "дымка, видимость <3 км".to_owned())
+    } else if cold && snow >= 15.0 && fresh >= 3.0 && wind < 6.0 && gust < 10.0 {
+        (
+            "Отлично",
+            format!("снег {} см, свеж. {} см", fmt_num(snow), fmt_num(fresh)),
+        )
+    } else if cold && snow >= 15.0 && wind < 6.0 && gust < 10.0 {
+        ("Хорошо", format!("снег {} см, плотный", fmt_num(snow)))
+    } else if cold && snow >= 5.0 && fresh >= 3.0 && wind < 6.0 && gust < 10.0 {
+        (
+            "Хорошо",
+            format!("снег {} см, свеж. {} см", fmt_num(snow), fmt_num(fresh)),
+        )
+    } else if cold && snow >= 5.0 && wind >= 6.0 {
+        ("Средне", wind_cause(input))
+    } else if cold {
+        ("Средне", format!("покров {} см", fmt_num(snow)))
+    } else {
+        ("Средне", "снег влажный".to_owned())
+    };
+
+    SeasonResult {
+        kind: InsightKind::Ski,
+        title: "Лыжи",
+        grade,
         text,
     }
 }
 
+fn evaluate_bike(input: &InsightInput<'_>) -> SeasonResult {
+    let Some(feels) = effective_temp(input) else {
+        return SeasonResult {
+            kind: InsightKind::Bike,
+            title: "Велосипед",
+            grade: "Нет данных",
+            text: "нет данных".to_owned(),
+        };
+    };
+    let wind = finite(input.wind_ms).unwrap_or(0.0);
+    let gust = finite(input.gust_ms).unwrap_or(0.0);
+    let precip = finite(input.current_precipitation_mm).unwrap_or(0.0);
+    let prob = finite(input.precipitation_probability_pct).unwrap_or(0.0);
+    let visibility = finite(input.visibility_km);
+
+    let grade = if feels <= -15.0
+        || feels >= 38.0
+        || wind >= 14.0
+        || gust >= 20.0
+        || precip >= 3.0
+        || visibility.is_some_and(|v| v < 0.2)
+    {
+        "Опасно"
+    } else if feels <= 0.0
+        || feels >= 34.0
+        || wind >= 10.0
+        || gust >= 12.0
+        || precip >= 0.5
+        || prob >= 60.0
+        || visibility.is_some_and(|v| v < 1.0)
+    {
+        "Плохо"
+    } else if feels < 8.0
+        || feels > 30.0
+        || wind >= 6.0
+        || gust >= 10.0
+        || precip >= 0.1
+        || prob >= 30.0
+        || visibility.is_some_and(|v| v < 3.0)
+    {
+        "Средне"
+    } else if (15.0..=25.0).contains(&feels)
+        && wind < 4.0
+        && gust < 8.0
+        && precip < 0.1
+        && prob < 20.0
+        && visibility.is_none_or(|v| v >= 5.0)
+    {
+        "Отлично"
+    } else if (10.0..=28.0).contains(&feels) {
+        "Хорошо"
+    } else {
+        "Средне"
+    };
+
+    let text = if feels <= 0.0 {
+        temp_cause(input, Some("мороз"))
+    } else if visibility.is_some_and(|v| v < 1.0) {
+        "туман, видимость <1 км".to_owned()
+    } else if feels < 8.0 {
+        temp_cause(input, Some("холодно"))
+    } else if precip >= 0.1 {
+        precip_cause(input, feels)
+    } else if wind >= 6.0 || gust >= 10.0 {
+        wind_cause(input)
+    } else if prob >= 30.0 {
+        prob_cause(input, feels)
+    } else if feels > 30.0 {
+        temp_cause(input, Some("жара"))
+    } else {
+        format!("сухо, {}", temp_description(input))
+    };
+
+    SeasonResult {
+        kind: InsightKind::Bike,
+        title: "Велосипед",
+        grade,
+        text,
+    }
+}
+
+fn evaluate_roads(input: &InsightInput<'_>) -> Evaluation {
+    let (Some(min), Some(max)) = (finite(input.road_min_temp_c), finite(input.road_max_temp_c))
+    else {
+        return Evaluation {
+            grade: "Нет данных",
+            text: "нет данных о погоде".to_owned(),
+        };
+    };
+    let precip = finite(input.road_precipitation_mm).unwrap_or(0.0);
+    let fresh = finite(input.fresh_snow_cm).unwrap_or(0.0);
+    let snow = finite(input.snow_depth_cm).unwrap_or(0.0);
+    let wind = finite(input.wind_ms).unwrap_or(0.0);
+    let gust = finite(input.gust_ms).unwrap_or(0.0);
+    let visibility = finite(input.visibility_km);
+    let temp = finite(input.temperature_c);
+
+    let (grade, text) = if visibility.is_some_and(|v| v < 0.2) {
+        ("Туман", "видимость <0.5 км".to_owned())
+    } else if fresh >= 10.0 || (wind >= 9.0 || gust >= 14.0) && (fresh >= 3.0 || snow >= 5.0) {
+        if wind >= 9.0 || gust >= 14.0 {
+            ("Замёты", "метель, заносы".to_owned())
+        } else {
+            ("Снегопад", format!("свежий снег {} см", fmt_num(fresh)))
+        }
+    } else if fresh >= 3.0 && min <= 0.0 {
+        ("Снег", format!("свежий снег {} см", fmt_num(fresh)))
+    } else if min < 0.0 && max > 0.0 && (precip >= 0.5 || fresh >= 1.0) {
+        ("Гололедица", "переход 0°, гололёд".to_owned())
+    } else if min < -1.0 && precip >= 0.5 {
+        ("Гололедица", "лёд на дорогах".to_owned())
+    } else if temp.is_some_and(|t| t > 0.0) && snow >= 1.0 && fresh < 3.0 {
+        ("Слякоть", "мокрый снег".to_owned())
+    } else if precip >= 0.5 && min > 0.0 {
+        ("Влажно", "мокро, без гололёда".to_owned())
+    } else if min <= -5.0 {
+        ("Норма", "сухо, холодный асфальт".to_owned())
+    } else if min < 0.0 {
+        ("Норма", "сухо, подморозило".to_owned())
+    } else if visibility.is_some_and(|v| v < 1.0) {
+        ("Туман", "видимость <1 км".to_owned())
+    } else {
+        ("Норма", "сухо, чисто".to_owned())
+    };
+
+    Evaluation { grade, text }
+}
+
+fn evaluate_kp(input: &InsightInput<'_>) -> Evaluation {
+    let Some(kp) = finite(input.kp_index) else {
+        return Evaluation {
+            grade: "Нет данных",
+            text: "Kp —".to_owned(),
+        };
+    };
+    let grade = if kp < 3.0 {
+        "Спокойное"
+    } else if kp < 5.0 {
+        "Повыш."
+    } else if kp < 6.0 {
+        "G1"
+    } else if kp < 7.0 {
+        "G2"
+    } else if kp < 8.0 {
+        "G3"
+    } else if kp < 9.0 {
+        "G4"
+    } else {
+        "G5"
+    };
+    Evaluation {
+        grade,
+        text: format!("Kp {kp:.1}"),
+    }
+}
+
+fn evaluate_uv(input: &InsightInput<'_>) -> (&'static str, String) {
+    let Some(uv) = finite(input.uv_index) else {
+        return ("Нет данных", "нет данных".to_owned());
+    };
+    let grade = if uv < 3.0 {
+        "Низкий"
+    } else if uv < 6.0 {
+        "Умеренный"
+    } else if uv < 8.0 {
+        "Высокий"
+    } else if uv < 11.0 {
+        "Оч. высокий"
+    } else {
+        "Экстрем."
+    };
+    let text = if input.is_night == Some(true) {
+        format!("{} — ночь", fmt_uv(uv))
+    } else {
+        format!("{} — {}", fmt_uv(uv), uv_phrase(uv))
+    };
+    (grade, text)
+}
+
+fn walk_text(
+    input: &InsightInput<'_>,
+    feels: f32,
+    visibility: Option<f32>,
+    wind: f32,
+    gust: f32,
+    precip: f32,
+    prob: f32,
+) -> String {
+    if feels <= -10.0 {
+        temp_cause(input, Some("мороз"))
+    } else if visibility.is_some_and(|v| v < 1.0) {
+        "туман, видимость <1 км".to_owned()
+    } else if precip >= 0.2 {
+        precip_cause(input, feels)
+    } else if wind >= 6.0 || gust >= 10.0 {
+        wind_cause(input)
+    } else if feels >= 32.0 {
+        temp_cause(input, Some("жара"))
+    } else if prob >= 40.0 {
+        prob_cause(input, feels)
+    } else if feels < 0.0 {
+        temp_cause(input, Some("холодно"))
+    } else if feels > 28.0 {
+        temp_cause(input, Some("жарко"))
+    } else {
+        format!("сухо, {}", temp_description(input))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sport_text(
+    input: &InsightInput<'_>,
+    feels: f32,
+    visibility: Option<f32>,
+    wind: f32,
+    gust: f32,
+    precip: f32,
+    prob: f32,
+    snow: bool,
+) -> String {
+    if feels <= -10.0 || feels >= 30.0 {
+        if feels >= 30.0 {
+            temp_cause(input, Some("жара"))
+        } else {
+            temp_cause(input, Some("мороз"))
+        }
+    } else if visibility.is_some_and(|v| v < 1.0) {
+        "туман, видимость <1 км".to_owned()
+    } else if precip >= 0.2 {
+        precip_cause(input, feels)
+    } else if wind >= 6.0 || gust >= 10.0 {
+        wind_cause(input)
+    } else if prob >= 40.0 {
+        prob_cause(input, feels)
+    } else if snow {
+        "снег на дистанции".to_owned()
+    } else if feels < 0.0 {
+        temp_cause(input, Some("холодно"))
+    } else {
+        temp_description(input)
+    }
+}
+
+fn effective_temp(input: &InsightInput<'_>) -> Option<f32> {
+    finite(input.feels_like_c).or_else(|| finite(input.temperature_c))
+}
+
+fn finite(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| v.is_finite())
+}
+
+fn temp_description(input: &InsightInput<'_>) -> String {
+    let air = finite(input.temperature_c).map(|v| fmt_temp_pref(Some(v), input.detailed_temp));
+    let feels = finite(input.feels_like_c).map(|v| fmt_temp_pref(Some(v), input.detailed_temp));
+    match (air, feels) {
+        (Some(air), Some(feels)) if air != feels => format!("{air}, ощ. {feels}"),
+        (Some(air), _) => air,
+        (None, Some(feels)) => format!("ощ. {feels}"),
+        (None, None) => "—".to_owned(),
+    }
+}
+
+fn temp_cause(input: &InsightInput<'_>, prefix: Option<&str>) -> String {
+    let description = temp_description(input);
+    match prefix.filter(|p| !p.is_empty()) {
+        Some(prefix) => format!("{prefix}, {description}"),
+        None => description,
+    }
+}
+
+fn wind_cause(input: &InsightInput<'_>) -> String {
+    if let Some(gust) = finite(input.gust_ms).filter(|g| *g >= 10.0) {
+        format!("порывы {} м/с", fmt_num(gust))
+    } else if let Some(wind) = finite(input.wind_ms) {
+        format!("ветер {} м/с", fmt_num(wind))
+    } else {
+        "ветер —".to_owned()
+    }
+}
+
+fn precip_cause(input: &InsightInput<'_>, feels: f32) -> String {
+    let amount = finite(input.current_precipitation_mm).unwrap_or(0.0);
+    if feels <= 0.0 {
+        format!("снег {} мм", fmt_num(amount))
+    } else {
+        format!("дождь {} мм", fmt_num(amount))
+    }
+}
+
+fn prob_cause(input: &InsightInput<'_>, feels: f32) -> String {
+    let prob = finite(input.precipitation_probability_pct)
+        .unwrap_or(0.0)
+        .round() as i32;
+    if feels <= 0.0 {
+        format!("снег {prob}%")
+    } else {
+        format!("дождь {prob}%")
+    }
+}
+
+fn clean_text(text: String) -> String {
+    truncate_chars(&text, TEXT_LIMIT)
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars().take(limit) {
+        out.push(ch);
+    }
+    out
+}
+
 fn current_hour(forecast: &ForecastSnapshot, now: DateTime<Utc>) -> Option<&HourlyForecast> {
-    forecast
-        .hourly
-        .iter()
-        .find(|hour| hour.at <= now && now < hour.at + chrono::Duration::hours(1))
+    forecast.current_hour(now)
 }
 
 fn next_24h_stats(
@@ -392,16 +761,6 @@ fn local_date(now: DateTime<Utc>, utc_offset_seconds: i32) -> chrono::NaiveDate 
         .unwrap_or_else(|| now.date_naive())
 }
 
-fn temperature_grade(temp: Option<f32>) -> &'static str {
-    match temp {
-        Some(value) if (18.0..=26.0).contains(&value) => "Отлично",
-        Some(value) if (10.0..18.0).contains(&value) => "Хорошо",
-        Some(value) if (0.0..10.0).contains(&value) => "Средне",
-        Some(_) => "Плохо",
-        None => "Нет данных",
-    }
-}
-
 fn fmt_temp_pref(value: Option<f32>, detailed: bool) -> String {
     let Some(value) = value else {
         return "—".to_owned();
@@ -427,43 +786,30 @@ fn fmt_temp_pref(value: Option<f32>, detailed: bool) -> String {
     }
 }
 
-fn wind_phrase(wind: Option<f32>, gust: Option<f32>) -> &'static str {
-    if gust.is_some_and(|value| value >= 10.0) {
-        return "порывистый ветер";
-    }
-    match wind {
-        Some(value) if value < 2.0 => "штиль",
-        Some(value) if value < 5.0 => "слабый ветер",
-        Some(value) if value < 9.0 => "умеренный ветер",
-        Some(_) => "сильный ветер",
-        None => "ветер —",
-    }
-}
-
-fn uv_phrase(uv: Option<f32>) -> &'static str {
-    match uv {
-        Some(value) if value < 3.0 => "низкий",
-        Some(value) if value < 6.0 => "умеренный",
-        Some(value) if value < 8.0 => "высокий",
-        Some(_) => "очень высокий",
-        None => "нет данных",
-    }
-}
-
-fn fmt_uv(value: f32) -> String {
-    if (value - value.round()).abs() < 0.05 {
-        format!("{}", value.round() as i32)
-    } else {
-        format!("{value:.1}")
-    }
-}
-
-fn fmt_cm(value: f32) -> String {
+fn fmt_num(value: f32) -> String {
     let value = value.max(0.0);
     if (value - value.round()).abs() < 0.05 {
         format!("{}", value.round() as i32)
     } else {
         format!("{value:.1}")
+    }
+}
+
+fn fmt_uv(value: f32) -> String {
+    fmt_num(value)
+}
+
+fn uv_phrase(uv: f32) -> &'static str {
+    if uv < 3.0 {
+        "низкий"
+    } else if uv < 6.0 {
+        "умеренный"
+    } else if uv < 8.0 {
+        "высокий"
+    } else if uv < 11.0 {
+        "очень высокий"
+    } else {
+        "экстремальный"
     }
 }
 
@@ -491,6 +837,22 @@ mod tests {
             snow_depth_cm: Some(0.0),
             visibility_m: Some(10_000.0),
             uv_index: Some(2.0),
+        }
+    }
+
+    fn assert_invariants(cards: &[InsightCard; 6]) {
+        for card in cards {
+            assert!(
+                card.text.chars().count() <= TEXT_LIMIT,
+                "{}: {:?} ({} chars)",
+                card.title,
+                card.text,
+                card.text.chars().count()
+            );
+            assert!(!card.text.contains('…'), "ellipsis in {:?}", card.text);
+            if let Some(grade) = &card.grade {
+                assert!(grade.chars().count() <= 11, "badge too long: {grade:?}");
+            }
         }
     }
 
@@ -553,72 +915,205 @@ mod tests {
     }
 
     #[test]
-    fn ski_considers_fresh_snow_and_wind() {
-        let deep_clear = build_insight_cards(&InsightInput {
-            temperature_c: Some(-5.0),
-            snow_depth_cm: Some(20.0),
-            wind_ms: Some(2.0),
-            ..InsightInput::default()
+    fn real_winter_case_has_unified_cause_and_correct_limits() {
+        let cards = build_insight_cards(&InsightInput {
+            detailed_temp: true,
+            temperature_c: Some(-20.7),
+            feels_like_c: Some(-23.8),
+            wind_ms: Some(0.2),
+            gust_ms: Some(0.5),
+            precipitation_probability_pct: Some(0.0),
+            current_precipitation_mm: Some(0.0),
+            snow_depth_cm: Some(27.0),
+            fresh_snow_cm: Some(0.0),
+            visibility_km: Some(10.0),
+            uv_index: Some(0.0),
+            road_min_temp_c: Some(-25.0),
+            road_max_temp_c: Some(-15.0),
+            road_precipitation_mm: Some(0.0),
+            kp_index: Some(0.7),
+            is_night: Some(true),
+            holiday_text: None,
         });
-        assert_eq!(deep_clear[2].title, "Лыжи");
-        assert_eq!(deep_clear[2].grade.as_deref(), Some("Отлично"));
-
-        let fresh_on_shallow = build_insight_cards(&InsightInput {
-            temperature_c: Some(-3.0),
-            snow_depth_cm: Some(6.0),
-            fresh_snow_cm: Some(4.0),
-            wind_ms: Some(2.0),
-            ..InsightInput::default()
-        });
-        assert_eq!(fresh_on_shallow[2].grade.as_deref(), Some("Хорошо"));
-        assert!(fresh_on_shallow[2].text.contains("свеж. 4 см"));
-
-        let windy_deep = build_insight_cards(&InsightInput {
-            temperature_c: Some(-5.0),
-            snow_depth_cm: Some(20.0),
-            wind_ms: Some(7.0),
-            ..InsightInput::default()
-        });
-        assert_eq!(windy_deep[2].grade.as_deref(), Some("Хорошо"));
-        assert!(windy_deep[2].text.contains("ветер 7 м/с"));
-
-        let windy_deep_fresh = build_insight_cards(&InsightInput {
-            temperature_c: Some(-5.0),
-            snow_depth_cm: Some(20.0),
-            fresh_snow_cm: Some(4.0),
-            wind_ms: Some(7.0),
-            ..InsightInput::default()
-        });
-        assert_eq!(windy_deep_fresh[2].grade.as_deref(), Some("Отлично"));
-
-        let strong_wind = build_insight_cards(&InsightInput {
-            temperature_c: Some(-5.0),
-            snow_depth_cm: Some(20.0),
-            wind_ms: Some(10.0),
-            ..InsightInput::default()
-        });
-        assert_eq!(strong_wind[2].grade.as_deref(), Some("Средне"));
-
-        let shallow_fresh = build_insight_cards(&InsightInput {
-            temperature_c: Some(-3.0),
-            snow_depth_cm: Some(3.0),
-            fresh_snow_cm: Some(5.0),
-            wind_ms: Some(2.0),
-            ..InsightInput::default()
-        });
-        assert_eq!(shallow_fresh[2].grade.as_deref(), Some("Средне"));
+        assert_invariants(&cards);
+        assert_eq!(cards[0].grade.as_deref(), Some("Плохо"));
+        assert_eq!(cards[0].text, "мороз, -20.7°, ощ. -23.8°");
+        assert_eq!(cards[1].grade.as_deref(), Some("Опасно"));
+        assert_eq!(cards[1].text, "мороз, -20.7°, ощ. -23.8°");
+        assert_eq!(cards[2].title, "Лыжи");
+        assert_eq!(cards[2].grade.as_deref(), Some("Плохо"));
+        assert_ne!(cards[2].grade.as_deref(), Some("Отлично"));
+        assert_eq!(cards[3].grade.as_deref(), Some("Норма"));
+        assert_eq!(cards[3].text, "сухо, холодный асфальт");
+        assert_eq!(cards[4].grade.as_deref(), Some("Спокойное"));
+        assert_eq!(cards[4].text, "Kp 0.7");
+        assert_eq!(cards[5].grade.as_deref(), Some("Низкий"));
+        assert_eq!(cards[5].text, "0 — ночь");
     }
 
     #[test]
-    fn magnet_card_uses_latest_kp_with_one_decimal() {
+    fn ideal_ski_requires_deep_fresh_snow_and_calm_cold() {
         let cards = build_insight_cards(&InsightInput {
-            kp_index: Some(5.33),
+            temperature_c: Some(-6.0),
+            feels_like_c: Some(-9.0),
+            wind_ms: Some(1.5),
+            gust_ms: Some(3.0),
+            snow_depth_cm: Some(20.0),
+            fresh_snow_cm: Some(5.0),
+            road_min_temp_c: Some(-10.0),
+            road_max_temp_c: Some(-4.0),
+            road_precipitation_mm: Some(5.0),
+            kp_index: Some(1.0),
+            uv_index: Some(0.3),
+            is_night: Some(false),
             ..InsightInput::default()
         });
-        assert_eq!(cards[4].title, "Маг. поле");
-        assert_eq!(cards[4].grade.as_deref(), Some("Буря"));
-        assert_eq!(cards[4].text, "Kp 5.3");
+        assert_invariants(&cards);
+        assert_eq!(cards[2].grade.as_deref(), Some("Отлично"));
+        assert_eq!(cards[2].text, "снег 20 см, свеж. 5 см");
 
+        let windy = build_insight_cards(&InsightInput {
+            temperature_c: Some(-6.0),
+            feels_like_c: Some(-12.0),
+            wind_ms: Some(7.0),
+            snow_depth_cm: Some(20.0),
+            fresh_snow_cm: Some(5.0),
+            ..InsightInput::default()
+        });
+        assert_eq!(windy[2].grade.as_deref(), Some("Плохо"));
+        assert_eq!(windy[2].text, "ветер 7 м/с");
+    }
+
+    #[test]
+    fn slush_ice_snowdrift_and_fog_are_limited() {
+        let slush = build_insight_cards(&InsightInput {
+            temperature_c: Some(2.5),
+            feels_like_c: Some(1.0),
+            wind_ms: Some(2.0),
+            snow_depth_cm: Some(10.0),
+            fresh_snow_cm: Some(0.0),
+            road_min_temp_c: Some(-1.0),
+            road_max_temp_c: Some(3.0),
+            road_precipitation_mm: Some(0.0),
+            ..InsightInput::default()
+        });
+        assert_invariants(&slush);
+        assert_eq!(slush[2].grade.as_deref(), Some("Плохо"));
+        assert_eq!(slush[2].text, "мокрый снег");
+        assert_eq!(slush[3].grade.as_deref(), Some("Слякоть"));
+
+        let ice = build_insight_cards(&InsightInput {
+            temperature_c: Some(-1.0),
+            feels_like_c: Some(-4.0),
+            road_min_temp_c: Some(-2.0),
+            road_max_temp_c: Some(2.0),
+            road_precipitation_mm: Some(1.2),
+            ..InsightInput::default()
+        });
+        assert_eq!(ice[3].grade.as_deref(), Some("Гололедица"));
+        assert_eq!(ice[3].text, "переход 0°, гололёд");
+
+        let snowdrift = build_insight_cards(&InsightInput {
+            temperature_c: Some(-8.0),
+            feels_like_c: Some(-12.0),
+            wind_ms: Some(10.0),
+            gust_ms: Some(16.0),
+            snow_depth_cm: Some(20.0),
+            fresh_snow_cm: Some(2.0),
+            road_min_temp_c: Some(-12.0),
+            road_max_temp_c: Some(-6.0),
+            road_precipitation_mm: Some(3.0),
+            ..InsightInput::default()
+        });
+        assert_invariants(&snowdrift);
+        assert_eq!(snowdrift[2].grade.as_deref(), Some("Плохо"));
+        assert_eq!(snowdrift[2].text, "порывы 16 м/с");
+        assert_eq!(snowdrift[3].grade.as_deref(), Some("Замёты"));
+        assert_eq!(snowdrift[3].text, "метель, заносы");
+
+        let fog = build_insight_cards(&InsightInput {
+            temperature_c: Some(8.0),
+            feels_like_c: Some(6.0),
+            visibility_km: Some(0.4),
+            snow_depth_cm: Some(0.0),
+            road_min_temp_c: Some(5.0),
+            road_max_temp_c: Some(10.0),
+            road_precipitation_mm: Some(0.0),
+            ..InsightInput::default()
+        });
+        assert_invariants(&fog);
+        assert_eq!(fog[0].grade.as_deref(), Some("Плохо"));
+        assert_eq!(fog[0].text, "туман, видимость <1 км");
+        assert_eq!(fog[2].title, "Велосипед");
+        assert_eq!(fog[2].grade.as_deref(), Some("Плохо"));
+        assert_eq!(fog[3].grade.as_deref(), Some("Туман"));
+    }
+
+    #[test]
+    fn kp_scales_and_uv_thresholds_match_noaa_and_who() {
+        let kp_cases = [
+            (2.9, "Спокойное"),
+            (3.0, "Повыш."),
+            (4.9, "Повыш."),
+            (5.0, "G1"),
+            (5.4, "G1"),
+            (6.0, "G2"),
+            (7.0, "G3"),
+            (8.0, "G4"),
+            (9.0, "G5"),
+        ];
+        for (kp, expected) in kp_cases {
+            let cards = build_insight_cards(&InsightInput {
+                kp_index: Some(kp),
+                ..InsightInput::default()
+            });
+            assert_eq!(cards[4].grade.as_deref(), Some(expected));
+            assert_eq!(cards[4].text, format!("Kp {kp:.1}"));
+        }
+
+        let uv_cases = [
+            (0.0, "Низкий"),
+            (2.9, "Низкий"),
+            (3.0, "Умеренный"),
+            (5.9, "Умеренный"),
+            (6.0, "Высокий"),
+            (7.0, "Высокий"),
+            (8.0, "Оч. высокий"),
+            (10.9, "Оч. высокий"),
+            (11.0, "Экстрем."),
+        ];
+        for (uv, expected) in uv_cases {
+            let cards = build_insight_cards(&InsightInput {
+                uv_index: Some(uv),
+                is_night: Some(false),
+                ..InsightInput::default()
+            });
+            assert_eq!(cards[5].grade.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn bike_avoids_useless_zero_precipitation_text() {
+        let cards = build_insight_cards(&InsightInput {
+            temperature_c: Some(22.0),
+            feels_like_c: Some(22.0),
+            wind_ms: Some(2.0),
+            gust_ms: Some(4.0),
+            precipitation_probability_pct: Some(0.0),
+            current_precipitation_mm: Some(0.0),
+            snow_depth_cm: Some(0.0),
+            visibility_km: Some(10.0),
+            ..InsightInput::default()
+        });
+        assert_invariants(&cards);
+        assert_eq!(cards[2].grade.as_deref(), Some("Отлично"));
+        assert_eq!(cards[2].text, "сухо, +22°");
+        assert!(!cards[0].text.contains("0%"));
+        assert!(!cards[1].text.contains("осадки 0%"));
+    }
+
+    #[test]
+    fn magnet_card_reports_missing_data() {
         let cards = build_insight_cards(&InsightInput::default());
         assert_eq!(cards[4].grade.as_deref(), Some("Нет данных"));
         assert_eq!(cards[4].text, "Kp —");

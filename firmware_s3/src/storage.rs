@@ -280,6 +280,7 @@ impl CachedForecast {
 
     pub fn into_parts(self) -> (ForecastView, Vec<GraphPoint>) {
         let mut view = self.view.into_view();
+        view.fetched_at_unix = self.fetched_at_unix;
         view.outdoor_fresh_snow_cm = self.fresh_snow_cm;
         (view, self.pressure_24h)
     }

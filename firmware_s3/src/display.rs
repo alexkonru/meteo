@@ -16,6 +16,7 @@ use core_logic::report::{
 };
 use core_logic::screen::ScreenId as Screen;
 use core_logic::ui_model::indoor_climate_status;
+use core_logic::FORECAST_STALE_AFTER_SECS;
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{DriveMode, Level, Output, OutputConfig};
 use esp_hal::ledc::channel::{self, ChannelIFace};
@@ -304,6 +305,7 @@ pub struct GraphPoint {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ForecastView {
+    pub fetched_at_unix: u64,
     pub outdoor_current_temp_c: Option<f32>,
     pub outdoor_humidity_pct: Option<f32>,
     pub outdoor_wind_ms: Option<f32>,
@@ -337,6 +339,7 @@ pub struct ForecastView {
 impl Default for ForecastView {
     fn default() -> Self {
         Self {
+            fetched_at_unix: 0,
             outdoor_current_temp_c: None,
             outdoor_humidity_pct: None,
             outdoor_wind_ms: None,
@@ -383,6 +386,7 @@ pub struct UiData<'a> {
     pub indoor_temp_history: &'a [GraphPoint],
     pub wifi_ip: Option<[u8; 4]>,
     pub forecast_loaded: bool,
+    pub weather_refreshing: bool,
     pub forecast: &'a ForecastView,
     pub active_photo_slot: Option<u8>,
     pub photo_revision: u32,
@@ -650,8 +654,19 @@ impl RenderCache {
             forecast: *data.forecast,
             wifi_status: data.wifi_status,
             wifi_ip: data.wifi_ip,
-            sync_pending: data.wifi_status <= 1
-                && (!data.forecast_loaded || data.unix_seconds.is_none()),
+            sync_pending: {
+                let forecast_age = data
+                    .unix_seconds
+                    .filter(|_| data.forecast.fetched_at_unix != 0)
+                    .map(|now| now.saturating_sub(data.forecast.fetched_at_unix));
+                let forecast_stale = data.forecast_loaded
+                    && forecast_age.is_none_or(|age| age > FORECAST_STALE_AFTER_SECS.max(0) as u64);
+                data.weather_refreshing
+                    || forecast_stale
+                    || (data.wifi_status <= 1
+                        && (!data.forecast_loaded || data.unix_seconds.is_none()))
+                    || (!data.forecast_loaded && data.wifi_status >= 2)
+            },
             current_brightness: data.current_brightness,
             summary_on: ui.summary_on,
             config_revision: data.config_revision,
@@ -3855,8 +3870,10 @@ fn fmt_int_temp(value: Option<f32>) -> String {
 
 fn grade_color(grade: &str) -> u16 {
     match grade {
-        "Отлично" | "Спокойное" | "Спокойно" | "Сухо" => COL_GREEN,
-        "Хорошо" | "Норма" | "Морозно" | "Влажно" | "Идёт снег" | "Небольшие" => {
+        "Отлично" | "Спокойное" | "Спокойно" | "Сухо" | "Норма" | "Низкий" => {
+            COL_GREEN
+        }
+        "Хорошо" | "Морозно" | "Влажно" | "Идёт снег" | "Небольшие" | "Умеренный" => {
             COL_ACCENT
         }
         "Средне"
@@ -3865,10 +3882,27 @@ fn grade_color(grade: &str) -> u16 {
         | "Возмущённое"
         | "Порывистый"
         | "Идёт дождь"
-        | "Осадки" => COL_YELLOW,
-        "Плохо" | "Очень плохо" | "Сильный" | "Буря" | "Гололедица" => {
-            COL_RED
-        }
+        | "Осадки"
+        | "Повыш."
+        | "G1"
+        | "Слякоть"
+        | "Высокий"
+        | "Оч. высокий" => COL_YELLOW,
+        "Плохо"
+        | "Опасно"
+        | "Очень плохо"
+        | "Сильный"
+        | "Буря"
+        | "Гололедица"
+        | "Снег"
+        | "Снегопад"
+        | "Замёты"
+        | "Туман"
+        | "G2"
+        | "G3"
+        | "G4"
+        | "G5"
+        | "Экстрем." => COL_RED,
         _ => COL_MUTED,
     }
 }
@@ -3913,6 +3947,15 @@ fn insight_cards(data: &UiData<'_>) -> [InsightCard; INSIGHT_SLOTS] {
         Some(holiday_titles.join(", "))
     };
 
+    let local_minutes = data.unix_seconds.map(|unix| {
+        let seconds = (unix as i64 + data.config.utc_offset_seconds as i64).rem_euclid(86_400);
+        (seconds / 60) as u16
+    });
+    let is_night = local_minutes
+        .zip(forecast.sunrise_minutes)
+        .zip(forecast.sunset_minutes)
+        .map(|((now, sunrise), sunset)| now < sunrise || now >= sunset);
+
     let input = InsightInput {
         detailed_temp: data.config.detailed_temp,
         temperature_c: temp,
@@ -3923,11 +3966,13 @@ fn insight_cards(data: &UiData<'_>) -> [InsightCard; INSIGHT_SLOTS] {
         current_precipitation_mm: forecast.outdoor_precipitation_mm,
         snow_depth_cm: forecast.outdoor_snow_depth_cm,
         fresh_snow_cm: forecast.outdoor_fresh_snow_cm,
+        visibility_km: forecast.outdoor_visibility_km,
         uv_index: forecast.outdoor_uv_index,
         road_min_temp_c: road_day.and_then(|day| day.temperature_min_c),
         road_max_temp_c: road_day.and_then(|day| day.temperature_max_c),
         road_precipitation_mm: road_day.and_then(|day| day.precipitation_sum_mm),
         kp_index: forecast.outdoor_kp_index,
+        is_night,
         holiday_text: holiday_text.as_deref(),
     };
     build_insight_cards(&input)
@@ -4209,6 +4254,48 @@ mod tests {
     fn assert_fits(text: &str, fonts: &[&Font], width: u16) {
         let (fitted, _) = fitted_text(text, fonts, width);
         assert_eq!(fitted, text, "helper truncated {text:?} to {fitted:?}");
+    }
+
+    #[test]
+    fn insight_badges_and_descriptions_fit_without_ellipsis() {
+        let badge_fonts = [&FONT_13_BOLD, &FONT_13_REG];
+        for badge in [
+            "Отлично",
+            "Хорошо",
+            "Средне",
+            "Плохо",
+            "Опасно",
+            "Нет данных",
+            "Спокойное",
+            "Повыш.",
+            "G1",
+            "G5",
+            "Низкий",
+            "Умеренный",
+            "Высокий",
+            "Оч. высокий",
+            "Экстрем.",
+            "Норма",
+            "Гололедица",
+            "Снег",
+            "Снегопад",
+            "Замёты",
+            "Туман",
+            "Слякоть",
+            "Влажно",
+        ] {
+            assert_fits(badge, &badge_fonts, 94);
+        }
+        for text in [
+            "мороз, -20.7°, ощ. -23.8°",
+            "сухо, холодный асфальт",
+            "снег 20 см, свеж. 5 см",
+            "туман, видимость <1 км",
+            "дымка, видимость <3 км",
+            "порывы 16 м/с",
+        ] {
+            assert_fits(text, &[&FONT_13_REG], 208);
+        }
     }
 
     #[test]
